@@ -1,0 +1,365 @@
+# Mirage
+
+Enterprise network traffic simulation for blue team training, detection engineering, and tabletop exercises.
+
+Mirage generates realistic synthetic PCAP captures alongside a complete set of detection artifacts — Sigma rules, Suricata rules, Zeek logs, and correlated Windows event logs — from a single command. Every packet is labeled with MITRE ATT&CK metadata, every attack event has a corresponding endpoint log entry, and every rule file references the real IPs and TTPs from the capture it came from.
+
+```
+python3 -m mirage --mode both --users 100 --threat-actor APT29 --output exercise.pcapng
+```
+
+One command produces:
+
+| File | Description |
+|------|-------------|
+| `exercise.pcapng` | PCAPNG with EPB frame comments encoding MITRE labels |
+| `exercise.json` | Manifest: topology, packet counts, full attack event log |
+| `exercise_report.pdf` | 15-page analytical report |
+| `exercise.sigma.yml` | Sigma rules — one SPECIFIC + one GENERIC per TTP |
+| `exercise.rules` | Suricata IDS rules (SIDs 9000000+) |
+| `exercise_rules.md` | Analyst guide with false-positive notes |
+| `exercise_conn.log` | Zeek conn.log (with `label`/`mitre_phase`/`mitre_ttp` columns) |
+| `exercise_dns.log` | Zeek dns.log |
+| `exercise_http.log` | Zeek http.log |
+| `exercise_ssl.log` | Zeek ssl.log |
+| `exercise_notice.log` | Zeek notice.log (one entry per attack phase) |
+| `exercise_events.json` | Windows Security + System events (NDJSON) |
+| `exercise_sysmon.json` | Sysmon Operational events (NDJSON) |
+
+## Installation
+
+**Option A — pip install (recommended)**
+
+```bash
+pip install mirage
+mirage --mode both --users 100 --output exercise.pcapng
+```
+
+**Option B — run from source, no install required**
+
+Unzip the release archive, then from inside the `mirage/` directory:
+
+```bash
+# Recommended — works from any working directory via absolute path:
+python3 /path/to/mirage/run.py --mode both --users 100 --output exercise.pcapng
+
+# Also works when your shell is already in the mirage/ root:
+python3 run.py --mode both --users 100 --output exercise.pcapng
+python3 -m mirage --mode both --users 100 --output exercise.pcapng
+```
+
+> **Note:** `python3 -m mirage` requires your working directory to be the
+> `mirage/` root (the folder containing `run.py` and the inner `mirage/`
+> package). If you get `No module named mirage`, use `python3 run.py` instead
+> or `cd` into the correct directory first.
+
+**Requirements**: Python ≥ 3.8, scapy ≥ 2.5.0, reportlab ≥ 4.0.0, PyYAML ≥ 6.0
+
+```bash
+pip install scapy reportlab PyYAML
+```
+
+On Linux, Scapy needs raw socket access for packet generation:
+
+```bash
+sudo setcap cap_net_raw+eip $(which python3)
+# or run with sudo
+```
+
+## Quick start
+
+```bash
+# Benign enterprise traffic only — for SIEM baseline training
+mirage --mode benign --users 200 --duration 28800 --output monday.pcapng
+
+# Full attack chain — generic 9-phase intrusion
+mirage --mode both --users 100 --seed 42 --output exercise.pcapng
+
+# Named threat actor profile
+mirage --mode both --users 100 --threat-actor APT29 --output apt29.pcapng
+
+# Inject an attack into an existing real capture
+mirage --blend-pcap monday.pcapng --blend-attack \
+            --threat-actor Lazarus --output monday_plus_lazarus.pcapng
+
+# List all available threat actor profiles
+mirage --list-actors
+
+# Skip detection outputs (faster, PCAP + PDF only)
+mirage --mode both --no-detections --output quick.pcapng
+```
+
+## Threat actor profiles
+
+Five built-in profiles model real threat actor tradecraft:
+
+| Actor | Origin | Defining TTP | Beacon |
+|-------|--------|--------------|--------|
+| APT29 | Russia SVR | Passive LDAP recon, DCSync, no port scans | HTTPS 60 min ±30% |
+| Lazarus | DPRK RGB | EternalBlue worm, fast C2, bulk exfil | HTTPS 5 min ±15% |
+| FIN7 | Russia/UA | Cobalt Strike, Kerberoasting, POS targeting | HTTPS 60 s ±15% |
+| VoltTyphoon | China MSS | LOLBin-only, WMI exec, 2-hour DNS C2 | DNS 2 h ±50% |
+| LAPSUS$ | SA/UK | MFA push-bomb, OAuth theft, no malware | HTTPS 30 s ±5% |
+
+### Custom playbooks
+
+Add new threat actors without touching Python. Drop a YAML file into a `playbooks/` directory:
+
+```yaml
+name: BlackCat
+aliases: [ALPHV, Noberus]
+origin: "Russia (criminal)"
+motivation: "Ransomware-as-a-service"
+description: "RaaS group using Rust-based ransomware..."
+mitre_group_id: G1016
+references:
+  - https://www.cisa.gov/news-events/cybersecurity-advisories/aa23-061a
+
+beacon_protocol: https
+beacon_interval_s: 45
+beacon_jitter_pct: 0.20
+c2_domains: ["{rand}.onion-proxy.net"]
+c2_user_agents: ["Mozilla/5.0 ...Chrome/121..."]
+persistence_mech: "Scheduled task + registry run key"
+
+phase_offsets:
+  recon: 0.03
+  initial_access: 0.06
+  command_and_control: 0.10
+  credential_access: 0.25
+  lateral_movement: 0.40
+  exfiltration: 0.70
+
+chain:
+  - phase: recon
+    ttp: T1046
+    mitre_key: nmap_syn
+    note: "SYN scan targeting RDP and SMB"
+    wireshark_filter: "tcp.flags.syn==1 and ip.src=={attacker_ip}"
+    analyst_note: "Nmap-style scan. Look for SYN-only from single source."
+    steps:
+      - generator: gen_nmap_syn
+        src: attacker
+        dst: targets
+        target_count: 4
+  - phase: exfiltration
+    ttp: T1041
+    mitre_key: exfil_https
+    note: "Pre-encryption exfil for double-extortion"
+    wireshark_filter: "ssl and ip.src=={pivot_ip} and ip.dst=={c2_ip}"
+    analyst_note: "High-volume outbound HTTPS to raw IP."
+    steps:
+      - generator: gen_exfil_https
+        src: pivot
+        dst: c2
+```
+
+```bash
+mirage --threat-actor BlackCat --playbooks-dir ./my_playbooks/ --output blackcat.pcapng
+```
+
+See `docs/playbook_authoring.md` for the full YAML schema and generator reference.
+
+## Detection engineering outputs
+
+### Sigma rules
+
+Each attack phase produces two rules in `exercise.sigma.yml`:
+
+- **SPECIFIC**: uses the actual IPs from this run — immediately usable as a regression test against the generated PCAP
+- **GENERIC**: TTP-class detection independent of IPs — production-ready for your SIEM
+
+```yaml
+# SPECIFIC — matches this exact capture
+title: 'APT29 credential_access (T1558.003) — Specific'
+logsource:
+  product: windows
+  service: security
+detection:
+  selection:
+    EventID: 4769
+    TicketEncryptionType: '0x17'
+    IpAddress: '10.2.0.7'
+  condition: selection
+level: high
+
+# GENERIC — matches any Kerberoasting
+title: 'MITRE T1558.003 — Credential Access Detection'
+detection:
+  selection:
+    EventID: 4769
+    TicketEncryptionType: '0x17'
+    |count() by IpAddress > 3
+  condition: selection
+level: medium
+```
+
+Convert to your SIEM with [pySigma](https://github.com/SigmaHQ/pySigma):
+
+```bash
+sigma convert -t splunk -p splunk_windows exercise.sigma.yml
+sigma convert -t elastic -p ecs_windows exercise.sigma.yml
+```
+
+### Suricata rules
+
+```bash
+# Test rules against the generated capture
+suricata -r exercise.pcapng -S exercise.rules -l /tmp/suricata_logs
+cat /tmp/suricata_logs/fast.log
+```
+
+Rules use protocol-accurate byte patterns: Kerberoasting targets UDP/88 with the RC4 etype signature, EternalBlue targets TCP/445 with the SMBv1 magic bytes, DNS tunneling uses `dsize: >80` with a TXT qtype threshold.
+
+### Zeek logs
+
+The five Zeek log files include three non-standard columns at the end of each row: `label`, `mitre_phase`, and `mitre_ttp`. These carry ground-truth annotations for SIEM training.
+
+```splunk
+# Splunk: find all malicious flows and their TTPs
+index=zeek sourcetype=bro_conn label=malicious
+| stats count by mitre_phase mitre_ttp id.orig_h id.resp_h
+
+# Hunt DNS tunneling
+index=zeek sourcetype=bro_dns mitre_ttp=T1071.004
+| table ts id.orig_h query answers
+
+# Zeek notice.log entries — one per attack phase
+index=zeek sourcetype=bro_notice
+| table ts note msg src dst
+```
+
+### Windows event logs
+
+The `_events.json` and `_sysmon.json` files are NDJSON — one JSON object per line — compatible with Splunk Universal Forwarder, Elastic/winlogbeat, and Microsoft Sentinel.
+
+```splunk
+# Splunk: find Kerberoasting events
+index=endpoint EventID=4769 TicketEncryptionType="0x17" label=malicious
+| table TimeCreated Computer EventData.TargetUserName EventData.ServiceName correlation_id
+
+# Pivot to network using correlation_id
+# The correlation_id value is a Wireshark display filter:
+# "kerberos and ip.src==10.2.0.7 and kerberos.msg_type==12"
+```
+
+The `correlation_id` field on every malicious endpoint event contains the Wireshark display filter from the corresponding network event, enabling direct cross-source pivot.
+
+## Protocol coverage
+
+49 packet generators covering:
+
+**Enterprise baseline**: ARP, STP, LLDP, DHCP, DHCPv6, DNS (with TTL-based cache model and trimodal latency), ICMP, ICMPv6 ND, NetBIOS, LLMNR, mDNS, SSDP, IGMP, NTP, SNMP, Syslog, HTTP (with response diversity 200/304/301/206/404), HTTP/2, TLS (with session resumption/0-RTT), TLS-resumed, SMTP STARTTLS, IMAP IDLE, SMB2, SSH, Kerberos, LDAP, WinRM, OCSP, IPP
+
+**Attack chain**: ICMP sweep, SYN scan, RDP brute force, EternalBlue (MS17-010), Kerberoasting, Mimikatz/LSASS, Pass-the-Hash, PsExec, HTTP C2, DNS tunneling, HTTPS exfil, LDAP recon (BloodHound-style), DCSync, WMI remote execution, MFA fatigue, slow DNS C2, long-interval HTTPS C2
+
+**Packet fidelity**: Per-host IP.id counters with OS-differentiated step sizes, OS-accurate TCP SYN options (Linux vs Windows), DNS TTL-based cache suppression, TLS session ticket resumption, HTTP/2 binary framing, TCP retransmission injection (0.2% default), delayed ACK coalescing (40% of pure ACKs), IP fragmentation, TTL hop decrement for external traffic
+
+## CLI reference
+
+```bash
+# After pip install:
+mirage [options]
+
+# From source (run.py from anywhere, or -m from the mirage/ root):
+python3 run.py [options]
+mirage [options]
+
+Simulation:
+  --mode {benign,malicious,both,report-only}
+  --users N           simulated workstation users (default: 100)
+  --servers N         additional server hosts (default: 10)
+  --duration S        capture duration in seconds (default: 3600)
+  --day-offset H      hour of day for simulation start (default: 8)
+  --subnets {1-6}     number of subnets to simulate
+  --vlan              enable 802.1Q VLAN tagging
+  --seed N            random seed for reproducibility
+  --retrans-rate R    TCP retransmission rate (default: 0.002)
+
+Threat actors:
+  --threat-actor NAME     profile name: APT29, Lazarus, FIN7, VoltTyphoon, LAPSUS
+  --playbooks-dir DIR     directory of additional .yaml playbook files
+  --list-actors           list all available profiles and exit
+
+Blend mode:
+  --blend-pcap FILE   path to existing PCAP to augment
+  --blend-attack      inject synthetic attack into the blend
+  --blend-noise       add synthetic benign traffic to the blend
+
+Output:
+  --output FILE       output PCAPNG path (default: enterprise_output.pcapng)
+  --no-report         skip PDF report generation
+  --no-detections     skip Sigma/Suricata/Zeek/Windows event generation
+```
+
+## Programmatic API
+
+```python
+from mirage import (
+    build_enterprise, write_pcapng, AttackContext,
+    generate_sigma_rules, generate_suricata_rules,
+    export_zeek_logs, generate_windows_events,
+    load_playbook, load_all_playbooks,
+)
+
+# Build simulation
+ctx = AttackContext(seed=42, mode="both", n_users=100, n_subnets=4,
+                    use_vlan=False, duration_s=3600, day_offset=8,
+                    output_file="exercise.pcapng", threat_actor="APT29")
+
+labeled, topo, ctx = build_enterprise(
+    n_users=100, n_servers=10, duration=3600, day_offset=8,
+    n_subnets=4, use_vlan=False, seed=42, mode="both",
+    attack_ctx=ctx, threat_actor="APT29",
+)
+
+# Write outputs
+write_pcapng(labeled, "exercise.pcapng", topo)
+generate_sigma_rules(ctx, "exercise.pcapng")
+generate_suricata_rules(ctx, labeled, "exercise.pcapng")
+export_zeek_logs(labeled, ctx, "exercise.pcapng")
+generate_windows_events(ctx, labeled, "exercise.pcapng")
+
+# Inspect results
+malicious = [lp for lp in labeled if lp.label == "malicious"]
+print(f"Attack phases: {set(lp.phase for lp in malicious)}")
+print(f"TTPs: {set(lp.ttp for lp in malicious)}")
+
+# Load a custom playbook
+profile = load_playbook("my_playbooks/BlackCat.yaml")
+print(f"Beacon: {profile.beacon_protocol} every {profile.beacon_interval_s}s")
+```
+
+## Development
+
+```bash
+git clone https://github.com/YOUR_ORG/mirage
+cd mirage
+pip install -e ".[dev]"
+
+# Verify it works
+python3 run.py --list-actors
+
+# Run tests
+pytest tests/ -v
+
+# Run with coverage
+pytest tests/ --cov=mirage --cov-report=term-missing
+
+# Lint
+ruff check mirage/
+```
+
+### Adding a new generator
+
+1. Add `def gen_<name>(pkts, attacker, ...) -> List[object]:` to `generator.py`
+2. It's automatically available in YAML playbooks as `generator: gen_<name>`
+3. Add a test to `tests/test_generators.py`
+
+### Adding a new threat actor
+
+Drop a YAML file in `playbooks/`. See `docs/playbook_authoring.md` for the full schema.
+
+## License
+
+MIT — see `LICENSE`.

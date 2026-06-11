@@ -1,0 +1,7 @@
+# Mirage runtime dependencies
+# Install with: pip install -r requirements.txt
+
+setuptools>=68.0      # build backend (required on Python 3.14+ where it is not bundled)
+scapy>=2.5.0          # packet construction and PCAPNG I/O
+reportlab>=4.0.0      # PDF analytical report generation
+PyYAML>=6.0           # threat actor playbook loading

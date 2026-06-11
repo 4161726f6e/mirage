@@ -1,0 +1,116 @@
+# custom_playbook.yaml
+# Example custom threat actor playbook for Mirage.
+# Drop any .yaml file into a directory and pass it with:
+#   mirage --threat-actor CustomActor --playbooks-dir examples/
+#
+# This example models a fictional financially-motivated actor targeting
+# e-commerce platforms with credential stuffing followed by data exfil.
+
+name: CustomActor
+aliases: ["Fictional APT", "FA-01"]
+origin: "Unknown (criminal)"
+motivation: "Financial — PCI data theft, credential sales"
+description: >
+  Fictional example actor for Mirage playbook authoring.
+  Uses active scanning, RDP brute-force for initial access, and
+  Kerberoasting for privilege escalation.
+mitre_group_id: G9998
+references:
+  - https://github.com/YOUR_ORG/mirage/blob/main/docs/playbook_authoring.md
+
+beacon_protocol: https
+beacon_interval_s: 90
+beacon_jitter_pct: 0.25
+c2_domains:
+  - "cdn-{rand}.delivery-net.com"
+  - "api.{rand}-analytics.io"
+c2_user_agents:
+  - "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0"
+
+persistence_mech: "Registry Run key + Scheduled task"
+
+phase_offsets:
+  recon:               0.03
+  initial_access:      0.06
+  command_and_control: 0.10
+  credential_access:   0.25
+  lateral_movement:    0.40
+  exfiltration:        0.75
+
+chain:
+  - phase: recon
+    ttp: T1046
+    mitre_key: nmap_syn
+    note: "SYN scan — targeting RDP, SMB, web ports"
+    wireshark_filter: "tcp.flags.syn==1 and ip.src=={attacker_ip}"
+    analyst_note: "High-rate SYN scan from single external IP. Nmap fingerprint (window=1024)."
+    steps:
+      - generator: gen_nmap_syn
+        src: attacker
+        dst: targets
+        target_count: 4
+
+  - phase: initial_access
+    ttp: T1110.001
+    mitre_key: rdp_brute
+    note: "RDP credential brute-force"
+    wireshark_filter: "tcp.port==3389 and ip.src=={attacker_ip}"
+    analyst_note: "6+ failed RDP logons from single IP within 30s. Account lockout likely."
+    steps:
+      - generator: gen_rdp_brute
+        src: attacker
+        dst: target_0
+
+  - phase: command_and_control
+    ttp: T1071.001
+    mitre_key: http_c2
+    note: "HTTPS beacon {beacon_interval_s}s ±{beacon_jitter_pct_pct}% to CDN lookalike"
+    wireshark_filter: "ssl and ip.src=={pivot_ip} and ip.dst=={c2_ip}"
+    analyst_note: "Periodic HTTPS to CDN-lookalike domain. 90s interval + 25% jitter."
+    steps:
+      - generator: gen_c2_https_slow
+        src: pivot
+        dst: c2
+        params:
+          interval_s: beacon_interval
+          jitter_pct: beacon_jitter
+          count: 8
+          ua: c2_ua
+
+  - phase: credential_access
+    ttp: T1558.003
+    mitre_key: kerberoast
+    note: "Kerberoasting for service account credentials"
+    wireshark_filter: "kerberos and ip.src=={pivot_ip}"
+    analyst_note: "Multiple TGS-REQ for service accounts (RC4/etype 0x17) in <10 seconds. Event 4769."
+    steps:
+      - generator: gen_kerberoast
+        src: pivot
+        dst: topo
+
+  - phase: lateral_movement
+    ttp: T1550.002
+    mitre_key: pth
+    note: "Pass-the-Hash to spread across payment segment"
+    wireshark_filter: "smb2 and ntlmssp and ip.src=={pivot_ip}"
+    analyst_note: "NTLMSSP Type3 with null LM response = definitive PTH. W2W SMB is anomalous."
+    steps:
+      - generator: gen_pth
+        src: pivot
+        dst: targets
+        target_count: 3
+        params:
+          t_spacing: 20
+
+  - phase: exfiltration
+    ttp: T1041
+    mitre_key: exfil_https
+    note: "Chunked HTTPS exfil of card data to C2"
+    wireshark_filter: "ssl and ip.src=={pivot_ip} and ip.dst=={c2_ip} and tcp.port==443"
+    analyst_note: "Chunked ~14KB HTTPS transfers (below DLP thresholds) to CDN-lookalike IP."
+    steps:
+      - generator: gen_exfil_https
+        src: pivot
+        dst: c2
+        params:
+          chunked: true

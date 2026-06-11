@@ -1,0 +1,133 @@
+# Volt Typhoon / Vanguard Panda / Bronze Silhouette
+# China (MSS) — critical infrastructure pre-positioning (OT/ICS networks).
+# Source: CISA AA23-144A, Microsoft MSTIC Volt Typhoon report
+# MITRE: G1017
+# Defining characteristic: ZERO malware dropped. LOLBin-only. Routes via SOHO proxies.
+
+name: VoltTyphoon
+aliases: [Vanguard Panda, Dev-0391, Bronze Silhouette]
+origin: "China (MSS)"
+motivation: "Critical infrastructure pre-positioning — OT/ICS, comms, utilities"
+description: >
+  LOLBin-only actor — no malware, no lateral tools, no dropped binaries.
+  Executes entirely via built-in Windows utilities (WMI, netsh, cmd.exe).
+  Routes all traffic through compromised SOHO routers. Uses 2-hour DNS
+  TXT beacons — the most infrequent interval of any tracked threat actor.
+mitre_group_id: G1017
+references:
+  - https://www.cisa.gov/news-events/cybersecurity-advisories/aa23-144a
+  - https://www.microsoft.com/en-us/security/blog/2023/05/24/volt-typhoon-targets-us-critical-infrastructure/
+
+beacon_protocol: dns
+beacon_interval_s: 7200
+beacon_jitter_pct: 0.50
+c2_domains:
+  - "{rand}.{rand}.com"
+  - "telemetry.update-service.net"
+c2_user_agents: []
+
+persistence_mech: "ntdsutil Kerberos ticket + LOLBin scheduled task (schtasks.exe)"
+
+phase_offsets:
+  recon:               0.01
+  initial_access:      0.02
+  command_and_control: 0.05
+  credential_access:   0.15
+  lateral_movement:    0.30
+  exfiltration:        0.80
+
+chain:
+  - phase: recon
+    ttp: T1069.002
+    mitre_key: nmap_syn
+    note: "Passive LDAP — no scan, no noise"
+    wireshark_filter: "ldap and ip.src=={attacker_ip}"
+    analyst_note: >
+      Volt Typhoon never runs port scans. LDAP enumeration only.
+      Absence of scan traffic before lateral movement is a profile-specific
+      indicator — most actors leave a scan signature.
+    steps:
+      - generator: gen_ldap_recon
+        src: attacker
+        dst: topo
+
+  - phase: initial_access
+    ttp: T1190
+    mitre_key: eternalblue
+    note: "VPN appliance exploit (Fortinet/Cisco/Citrix CVE)"
+    wireshark_filter: "ssl and ip.src=={attacker_ip}"
+    analyst_note: >
+      No phishing. Initial access via zero-day or N-day VPN appliance
+      exploit (Fortinet CVE-2022-40684, Cisco IOS XE, Citrix Bleed).
+      First traffic from attacker is directly to internal hosts.
+    steps:
+      - generator: gen_tls
+        src: attacker
+        dst: c2
+        params:
+          sni_template: "vpn-gateway-{rand5}.corp"
+          t_offset: 0.0
+
+  - phase: command_and_control
+    ttp: T1071.004
+    mitre_key: dns_tunnel
+    note: "Slow DNS TXT C2 at {beacon_interval_s}s ±{beacon_jitter_pct_pct}% jitter"
+    wireshark_filter: "dns.qry.type==16 and ip.src=={pivot_ip}"
+    analyst_note: >
+      2-hour beacon interval with 50% jitter makes this undetectable
+      by volumetric or threshold rules. Requires ML-based periodicity
+      detection across multi-day windows. TXT record TTL=0 (non-cacheable
+      = live command payload). Route through SOHO proxy means apparent
+      source IP rotates.
+    steps:
+      - generator: gen_slow_dns_c2
+        src: pivot
+        dst: topo
+        params:
+          interval_s: beacon_interval
+          jitter_pct: beacon_jitter
+          count: 3
+
+  - phase: credential_access
+    ttp: T1003.006
+    mitre_key: mimikatz
+    note: "DCSync for krbtgt — no Mimikatz binary dropped"
+    wireshark_filter: "dcerpc and ip.src=={pivot_ip} and ip.dst=={dc_ip}"
+    analyst_note: >
+      DCSync via ntdsutil or built-in AD replication. No Mimikatz binary.
+      DRSUAPI BIND from non-DC. Event 4662 (DS-Replication-Get-Changes-All).
+    steps:
+      - generator: gen_dcsync
+        src: pivot
+        dst: dc
+
+  - phase: lateral_movement
+    ttp: T1047
+    mitre_key: wmi_exec
+    note: "WMI remote execution — no files dropped on target"
+    wireshark_filter: "(tcp.port==135 or dcerpc) and ip.src=={pivot_ip}"
+    analyst_note: >
+      TCP/135 endpoint mapper BIND, then dynamic high-port WMI interface.
+      Command is a base64-encoded PowerShell one-liner (no binary drop).
+      Detect via Sysmon Event 1: parent WmiPrvSE.exe spawning cmd.exe/powershell.
+    steps:
+      - generator: gen_wmi_exec
+        src: pivot
+        dst: targets
+        target_count: 3
+        params:
+          t_spacing: 60
+
+  - phase: exfiltration
+    ttp: T1071.004
+    mitre_key: dns_tunnel
+    note: "Minimal DNS TXT tunnel — slow, low-volume exfil"
+    wireshark_filter: "dns.qry.type==16 and ip.src=={pivot_ip}"
+    analyst_note: >
+      Small, slow DNS exfil consistent with intelligence collection
+      (file metadata, credentials, network maps) rather than bulk data theft.
+      Volume typically <1MB total — compare against baseline DNS query rate.
+    steps:
+      - generator: gen_dns_tunnel
+        src: pivot
+        dst: topo

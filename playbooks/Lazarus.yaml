@@ -1,0 +1,151 @@
+# Lazarus Group / Hidden Cobra / ZINC / Sapphire Sleet
+# North Korea (RGB Bureau 121) — financial theft + espionage.
+# Source: CISA AA20-239A, Mandiant Hidden Cobra reports
+# MITRE: G0032
+
+name: Lazarus
+aliases: [Hidden Cobra, ZINC, Sapphire Sleet]
+origin: "North Korea (RGB Bureau 121)"
+motivation: "Financial theft + espionage — funds regime via crypto/bank heists"
+description: >
+  DPRK actor combining espionage with financial crime. Aggressive SMB
+  worm propagation via EternalBlue. Pairs exploit-first approach with PTH
+  against patched hosts. Fast C2 beacon (5 min). Bulk exfil.
+mitre_group_id: G0032
+references:
+  - https://www.cisa.gov/news-events/cybersecurity-advisories/aa20-239a
+
+beacon_protocol: https
+beacon_interval_s: 300
+beacon_jitter_pct: 0.15
+c2_domains:
+  - "{rand}-update.com"
+  - "cdn-{rand}.download"
+c2_user_agents:
+  - "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:68.0) Gecko/20100101 Firefox/68.0"
+
+persistence_mech: "Registry Run key + DLL sideloading in legitimate software dir"
+
+phase_offsets:
+  recon:               0.01
+  initial_access:      0.03
+  exploitation:        0.10
+  credential_access:   0.15
+  lateral_movement:    0.20
+  command_and_control: 0.08
+  exfiltration:        0.50
+
+chain:
+  - phase: recon
+    ttp: T1046
+    mitre_key: icmp_sweep
+    note: "Aggressive ICMP sweep + SYN scan of workstation subnet"
+    wireshark_filter: "icmp and ip.src=={attacker_ip}"
+    analyst_note: >
+      Noisier than espionage actors — Lazarus scans first, then exploits.
+      Sequential ICMP to /24, followed by SYN scans to each live host.
+    steps:
+      - generator: gen_icmp_sweep
+        src: attacker
+        dst: subnet_prefix
+      - generator: gen_nmap_syn
+        src: attacker
+        dst: targets
+        target_count: 3
+
+  - phase: initial_access
+    ttp: T1195.002
+    mitre_key: rdp_brute
+    note: "Trojanized update package download via HTTPS"
+    wireshark_filter: "ssl and ip.src=={pivot_ip}"
+    analyst_note: >
+      Trojanized software update or LinkedIn job-offer lure delivers a
+      weaponized installer. DNS + HTTPS to a newly-seen domain with a
+      large binary download from a workstation.
+    steps:
+      - generator: gen_tls
+        src: attacker
+        dst: c2
+        params:
+          sni_template: "update-{rand5}.com"
+
+  - phase: exploitation
+    ttp: T1210
+    mitre_key: eternalblue
+    note: "EternalBlue (MS17-010) against unpatched SMB hosts"
+    wireshark_filter: "smb and ip.src=={attacker_ip}"
+    analyst_note: >
+      SMBv1 negotiation (0xffSMB magic) followed by malformed TRANS2
+      SESSION_SETUP with 0x200-byte 'A' sled. Suricata ET EXPLOIT
+      MS17-010 (SID 2024217). Server RST/no response = likely crash.
+    steps:
+      - generator: gen_eternalblue
+        src: attacker
+        dst: target_1
+
+  - phase: command_and_control
+    ttp: T1071.001
+    mitre_key: http_c2
+    note: "HTTPS beacon {beacon_interval_s}s ±{beacon_jitter_pct_pct}%"
+    wireshark_filter: "ssl and ip.src=={pivot_ip} and ip.dst=={c2_ip}"
+    analyst_note: >
+      5-minute beacon with low jitter. More detectable than APT29 but
+      Lazarus prioritises speed over stealth. Look for regular outbound
+      HTTPS to IP with stale or absent DNS resolution.
+    steps:
+      - generator: gen_c2_https_slow
+        src: pivot
+        dst: c2
+        params:
+          interval_s: beacon_interval
+          jitter_pct: beacon_jitter
+          count: 5
+          ua: c2_ua
+
+  - phase: credential_access
+    ttp: T1558.003
+    mitre_key: kerberoast
+    note: "Kerberoasting + LSASS dump"
+    wireshark_filter: "kerberos and ip.src=={pivot_ip}"
+    analyst_note: >
+      Multiple TGS-REQ for distinct SPNs from single host within seconds.
+      RC4 (etype 0x17) responses indicate crackable tickets (Event 4769).
+    steps:
+      - generator: gen_kerberoast
+        src: pivot
+        dst: topo
+      - generator: gen_mimikatz
+        src: pivot
+        dst: dc
+
+  - phase: lateral_movement
+    ttp: T1550.002
+    mitre_key: pth
+    note: "PTH to patched hosts after EternalBlue on unpatched"
+    wireshark_filter: "smb2 and ntlmssp and ip.src=={pivot_ip}"
+    analyst_note: >
+      After EternalBlue pivot, moves laterally to patched systems via PTH.
+      Null LM response in NTLMSSP Type3 = definitive PTH indicator.
+    steps:
+      - generator: gen_pth
+        src: pivot
+        dst: targets
+        target_count: 3
+        params:
+          t_spacing: 20
+
+  - phase: exfiltration
+    ttp: T1041
+    mitre_key: exfil_https
+    note: "Bulk compressed archive exfil over HTTPS"
+    wireshark_filter: "ssl and ip.src=={pivot_ip} and ip.dst=={c2_ip} and tcp.port==443"
+    analyst_note: >
+      Large single-transfer exfil (not chunked) — Lazarus stages data
+      into a compressed archive then transfers at once. High-volume
+      asymmetric HTTPS to residential proxy IP.
+    steps:
+      - generator: gen_exfil_https
+        src: pivot
+        dst: c2
+        params:
+          chunked: false
