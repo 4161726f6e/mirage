@@ -67,6 +67,23 @@ class TestSigmaRules:
             content = f.read()
         assert "logsource:" in content
 
+    def test_sigma_file_is_valid_yaml(self, detection_outputs):
+        import yaml
+        base = detection_outputs["out"].replace(".pcapng", "")
+        with open(base + ".sigma.yml") as f:
+            docs = [d for d in yaml.safe_load_all(f) if d]
+        assert docs, "no Sigma rules parsed"
+        names = {d["name"] for d in docs if "name" in d}
+        for d in docs:
+            assert "title" in d and "id" in d
+            assert ("detection" in d) != ("correlation" in d)
+            if "detection" in d:
+                assert "condition" in d["detection"]
+                for value in d["detection"].values():
+                    assert "count()" not in str(value)
+            else:
+                assert set(d["correlation"]["rules"]) <= names
+
     def test_sigma_has_level_field(self, detection_outputs):
         base = detection_outputs["out"].replace(".pcapng", "")
         with open(base + ".sigma.yml") as f:

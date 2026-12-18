@@ -32,6 +32,7 @@ detection:
 # GENERIC — production-ready TTP-class detection
 title: 'MITRE T1558.003 — Kerberoasting Detection'
 id: <uuid>
+name: mirage_t1558_003_generic
 status: experimental
 level: medium
 logsource:
@@ -41,9 +42,30 @@ detection:
   selection:
     EventID: 4769
     TicketEncryptionType: '0x17'
-    |count() by IpAddress > 3
   condition: selection
+
+---
+
+# GENERIC THRESHOLD — Sigma correlation rule (threshold TTPs only:
+# T1110.001, T1558.003, T1621). Fires on > 3 matches per IP in 10 seconds.
+title: 'MITRE T1558.003 — Kerberoasting Threshold'
+id: <uuid>
+status: experimental
+level: medium
+correlation:
+  type: event_count
+  rules:
+    - mirage_t1558_003_generic
+  group-by:
+    - IpAddress
+  timespan: 10s
+  condition:
+    gt: 3
 ```
+
+Correlation rules need a pySigma backend that supports them; the Splunk backend
+does (`sigma convert -t splunk -p splunk_windows` turns them into `stats count ... by`
+searches). Check your backend's documentation for correlation support.
 
 ### Logsource mapping
 

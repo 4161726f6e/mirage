@@ -4885,7 +4885,8 @@ _TTP_KNOWLEDGE: dict = {
                     "event_ids":[]},
     "T1110.001":   {"sigma_logsource": {"product":"windows","service":"security"},
                     "sigma_specific":  "EventID: 4625\n            LogonType: 10\n            IpAddress: '{attacker_ip}'",
-                    "sigma_generic":   "EventID: 4625\n            LogonType: 10\n            |count() by IpAddress > 5",
+                    "sigma_generic":   "EventID: 4625\n            LogonType: 10",
+                    "sigma_correlation": {"group_by": ["IpAddress"], "timespan": "1m", "gt": 5},
                     "sigma_fp":        "Users with forgotten passwords. Threshold > 5 in 60s.",
                     "suricata_proto":"tcp","suricata_dst_port":"3389","suricata_content":[],
                     "suricata_options":'threshold: type both, track by_src, count 5, seconds 60; flags: S;',
@@ -4900,7 +4901,8 @@ _TTP_KNOWLEDGE: dict = {
                     "event_ids":[]},
     "T1558.003":   {"sigma_logsource": {"product":"windows","service":"security"},
                     "sigma_specific":  "EventID: 4769\n            TicketEncryptionType: '0x17'\n            IpAddress: '{pivot_ip}'",
-                    "sigma_generic":   "EventID: 4769\n            TicketEncryptionType: '0x17'\n            |count() by IpAddress > 3",
+                    "sigma_generic":   "EventID: 4769\n            TicketEncryptionType: '0x17'",
+                    "sigma_correlation": {"group_by": ["IpAddress"], "timespan": "10s", "gt": 3},
                     "sigma_fp":        "Legacy apps enforcing RC4. Check TicketEncryptionType.",
                     "suricata_proto":"udp","suricata_dst_port":"88",
                     "suricata_content":[r'content:"|6c|"; depth:1;', r'content:"|17 00|"; distance:30; within:40;'],
@@ -4932,7 +4934,7 @@ _TTP_KNOWLEDGE: dict = {
                     "event_ids":[7045,4697,4688]},
     "T1071.001":   {"sigma_logsource": {"product":"zeek","category":"http"},
                     "sigma_specific":  "id.orig_h: '{pivot_ip}'\n            id.resp_h: '{c2_ip}'",
-                    "sigma_generic":   "id.resp_h|re: '^(\\\\d{1,3}\\.){3}\\\\d{1,3}$'\n            uri|contains: ['/updates/','/push','/api/telemetry']",
+                    "sigma_generic":   "id.resp_h|re: '^(\\d{1,3}\\.){3}\\d{1,3}$'\n            uri|contains: ['/updates/','/push','/api/telemetry']",
                     "sigma_fp":        "Legitimate analytics. Key: raw IP as Host, not hostname.",
                     "suricata_proto":"http","suricata_dst_port":"80",
                     "suricata_content":[r'content: "GET "; http_method;'],
@@ -4940,7 +4942,7 @@ _TTP_KNOWLEDGE: dict = {
                     "event_ids":[]},
     "T1071.004":   {"sigma_logsource": {"product":"zeek","category":"dns"},
                     "sigma_specific":  "id.orig_h: '{pivot_ip}'\n            qtype_name: 'TXT'",
-                    "sigma_generic":   "qtype_name: 'TXT'\n            query|re: '^[a-z2-7]{20,}\\\\.'",
+                    "sigma_generic":   "qtype_name: 'TXT'\n            query|re: '^[a-z2-7]{20,}\\.'",
                     "sigma_fp":        "SPF/DKIM TXT lookups. Suspicious: long base32 subdomain from workstation.",
                     "suricata_proto":"udp","suricata_dst_port":"53",
                     "suricata_content":[r'content:"|00 10|"; offset:2; within:4;'],
@@ -4948,7 +4950,7 @@ _TTP_KNOWLEDGE: dict = {
                     "event_ids":[]},
     "T1041":       {"sigma_logsource": {"product":"zeek","category":"ssl"},
                     "sigma_specific":  "id.orig_h: '{pivot_ip}'\n            id.resp_h: '{c2_ip}'\n            orig_bytes|gte: 50000",
-                    "sigma_generic":   "id.resp_p: 443\n            id.resp_h|re: '^(\\\\d{1,3}\\.){3}\\\\d{1,3}$'\n            orig_bytes|gte: 100000",
+                    "sigma_generic":   "id.resp_p: 443\n            id.resp_h|re: '^(\\d{1,3}\\.){3}\\d{1,3}$'\n            orig_bytes|gte: 100000",
                     "sigma_fp":        "Cloud backup, Windows Update. Correlate: raw IP + high outbound.",
                     "suricata_proto":"tcp","suricata_dst_port":"443",
                     "suricata_content":[r'content:"|17 03 03|"; depth:3;'],
@@ -4972,7 +4974,8 @@ _TTP_KNOWLEDGE: dict = {
                     "event_ids":[1,3]},
     "T1621":       {"sigma_logsource": {"product":"windows","service":"security"},
                     "sigma_specific":  "EventID: 4625\n            LogonType: 3\n            IpAddress: '{attacker_ip}'",
-                    "sigma_generic":   "EventID: 4625\n            |count() by IpAddress > 5\n            timespan: 10m",
+                    "sigma_generic":   "EventID: 4625",
+                    "sigma_correlation": {"group_by": ["IpAddress"], "timespan": "10m", "gt": 5},
                     "sigma_fp":        "Users with bad passwords. Count > 5 in 10 min from same IP.",
                     "suricata_proto":"tcp","suricata_dst_port":"443",
                     "suricata_content":[r'content:"login.microsoftonline.com"; nocase; tls.sni;'],
@@ -4984,6 +4987,16 @@ _TTP_KNOWLEDGE: dict = {
 def _sigma_uid() -> str:
     """Generate a UUID4 for a Sigma rule id field."""
     return str(uuid.UUID(int=random.getrandbits(128), version=4))
+
+
+def _sigma_selection(fragment: str, indent: int = 8) -> str:
+    """Re-indent a multi-line detection fragment so every field sits at the same level.
+
+    Knowledge-base fragments are written with "\n" plus arbitrary indentation; in YAML a
+    more-indented line is a continuation of the previous scalar, not a new key.
+    """
+    pad = "\n" + " " * indent
+    return pad.join(line.strip() for line in fragment.splitlines() if line.strip())
 
 
 def generate_sigma_rules(ctx: "AttackContext", output_base: str) -> str:
@@ -5077,8 +5090,10 @@ def generate_sigma_rules(ctx: "AttackContext", output_base: str) -> str:
 
         ls = kb["sigma_logsource"]
         logsource_str = "\n".join(f"    {k}: {v}" for k,v in ls.items())
-        sigma_specific = _resolve(kb["sigma_specific"])
-        sigma_generic  = _resolve(kb["sigma_generic"])
+        sigma_specific = _sigma_selection(_resolve(kb["sigma_specific"]))
+        sigma_generic  = _sigma_selection(_resolve(kb["sigma_generic"]))
+        correlation    = kb.get("sigma_correlation")
+        generic_name   = f"mirage_{ttp.lower().replace('.', '_')}_generic"
         phase = ev.phase
         event_id_comment = (
             f"    # Correlated Windows Event IDs: {', '.join(str(e) for e in kb['event_ids'])}"
@@ -5087,6 +5102,7 @@ def generate_sigma_rules(ctx: "AttackContext", output_base: str) -> str:
 
         uid_specific = _sigma_uid()
         uid_generic  = _sigma_uid()
+        description  = (ev.description[:120] if ev.description else ttp).replace("\n", " ")
 
         sigma_lines += [
             f"---",
@@ -5097,7 +5113,7 @@ def generate_sigma_rules(ctx: "AttackContext", output_base: str) -> str:
             f"id: {uid_specific}",
             f"status: test",
             f"description: |",
-            f"    {ev.description[:120] if ev.description else ttp} |",
+            f"    {description} |",
             f"    Source PCAP: {pcap_name}",
             f"author: mirage",
             f"date: {generated_at[:10]}",
@@ -5115,9 +5131,11 @@ def generate_sigma_rules(ctx: "AttackContext", output_base: str) -> str:
             f"    - {kb['sigma_fp']}",
             f"level: high",
             f"",
+            f"---",
             f"# GENERIC — production-ready, matches any {ttp}",
             f"title: 'MITRE {ttp} — {phase.replace('_',' ').title()} Detection'",
             f"id: {uid_generic}",
+            f"name: {generic_name}" if correlation else "",
             f"status: experimental",
             f"description: |",
             f"    Generic detection for {ttp}. Trigger: {kb['sigma_fp']}",
@@ -5137,6 +5155,31 @@ def generate_sigma_rules(ctx: "AttackContext", output_base: str) -> str:
             f"level: medium",
             f"",
         ]
+
+        if correlation:
+            sigma_lines += [
+                f"---",
+                f"# GENERIC THRESHOLD — fires when the GENERIC rule above matches more than "
+                f"{correlation['gt']} times per {', '.join(correlation['group_by'])} in {correlation['timespan']}",
+                f"title: 'MITRE {ttp} — {phase.replace('_',' ').title()} Threshold'",
+                f"id: {_sigma_uid()}",
+                f"status: experimental",
+                f"author: mirage",
+                f"date: {generated_at[:10]}",
+                f"correlation:",
+                f"    type: event_count",
+                f"    rules:",
+                f"        - {generic_name}",
+                f"    group-by:",
+                *[f"        - {field}" for field in correlation["group_by"]],
+                f"    timespan: {correlation['timespan']}",
+                f"    condition:",
+                f"        gt: {correlation['gt']}",
+                f"falsepositives:",
+                f"    - {kb['sigma_fp']}",
+                f"level: medium",
+                f"",
+            ]
 
         guide_lines.append(
             f"| {phase} | {ttp} | `{ev.wireshark_filter}` | "
