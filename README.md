@@ -28,12 +28,18 @@ One command produces:
 
 ## Installation
 
-**Option A — pip install (recommended)**
+**Option A — pip install from GitHub (recommended)**
 
 ```bash
-pip install mirage
+pip install "git+https://github.com/4161726f6e/mirage.git"
 mirage --mode both --users 100 --output exercise.pcapng
 ```
+
+Or from a local clone: `git clone https://github.com/4161726f6e/mirage.git && pip install ./mirage`
+
+> **Note:** Mirage is not published on PyPI. `pip install mirage` installs an
+> unrelated package (a JWST telescope data simulator) that happens to use the
+> same name, so always install from the GitHub URL or a local checkout.
 
 **Option B — run from source, no install required**
 
@@ -164,14 +170,17 @@ See `docs/playbook_authoring.md` for the full YAML schema and generator referenc
 
 ### Sigma rules
 
-Each attack phase produces two rules in `exercise.sigma.yml`:
+Each attack phase produces two rules in `exercise.sigma.yml`, each in its own YAML document:
 
 - **SPECIFIC**: uses the actual IPs from this run — immediately usable as a regression test against the generated PCAP
 - **GENERIC**: TTP-class detection independent of IPs — production-ready for your SIEM
 
+Threshold detections (brute force, Kerberoasting, MFA fatigue) add a third document: a
+[Sigma correlation rule](https://github.com/SigmaHQ/sigma-specification) that counts the GENERIC rule's matches.
+
 ```yaml
 # SPECIFIC — matches this exact capture
-title: 'APT29 credential_access (T1558.003) — Specific'
+title: 'APT29 Credential Access (T1558.003) — Specific'
 logsource:
   product: windows
   service: security
@@ -182,15 +191,31 @@ detection:
     IpAddress: '10.2.0.7'
   condition: selection
 level: high
-
-# GENERIC — matches any Kerberoasting
+---
+# GENERIC — matches any RC4 service ticket request
 title: 'MITRE T1558.003 — Credential Access Detection'
+name: mirage_t1558_003_generic
+logsource:
+  product: windows
+  service: security
 detection:
   selection:
     EventID: 4769
     TicketEncryptionType: '0x17'
-    |count() by IpAddress > 3
   condition: selection
+level: medium
+---
+# GENERIC THRESHOLD — more than 3 matches per source IP in 10 seconds
+title: 'MITRE T1558.003 — Credential Access Threshold'
+correlation:
+  type: event_count
+  rules:
+    - mirage_t1558_003_generic
+  group-by:
+    - IpAddress
+  timespan: 10s
+  condition:
+    gt: 3
 level: medium
 ```
 
@@ -333,7 +358,7 @@ print(f"Beacon: {profile.beacon_protocol} every {profile.beacon_interval_s}s")
 ## Development
 
 ```bash
-git clone https://github.com/YOUR_ORG/mirage
+git clone https://github.com/4161726f6e/mirage.git
 cd mirage
 pip install -e ".[dev]"
 

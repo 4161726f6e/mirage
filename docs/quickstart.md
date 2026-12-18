@@ -3,15 +3,16 @@
 ## Installation
 
 ```bash
-git clone https://github.com/your-org/mirage.git
+git clone https://github.com/4161726f6e/mirage.git
 cd mirage
 pip install -r requirements.txt
 ```
 
-Or install as a package:
+Or install as a package straight from GitHub (Mirage is not on PyPI, and
+`pip install mirage` gets an unrelated JWST simulator):
 
 ```bash
-pip install mirage
+pip install "git+https://github.com/4161726f6e/mirage.git"
 ```
 
 ## Your first exercise in 5 minutes

@@ -1,3 +1,18 @@
+## [Unreleased]
+
+### Fixed
+- Generated `.sigma.yml` files are now valid YAML and load in pySigma. Multi-line
+  detection selections were indented inconsistently, which made every rule with
+  more than one field fail to parse.
+- SPECIFIC and GENERIC rules for a TTP are now separate YAML documents; they
+  previously shared one document, so the GENERIC rule overwrote the SPECIFIC one.
+- Threshold rules (T1110.001, T1558.003, T1621) use Sigma correlation rules
+  (`event_count`) instead of the deprecated `|count() by` syntax inside the selection.
+- Raw-IP and DNS-tunnel regexes now emit `\d` / `\.` instead of a doubled backslash,
+  which matched a literal backslash instead of a digit or dot.
+- README and quickstart no longer say `pip install mirage`, which installs an
+  unrelated PyPI package; they install from the GitHub repository instead.
+
 ## [1.2.2] — 2026-06-11
 
 ### Added
