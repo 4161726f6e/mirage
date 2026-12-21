@@ -1,4 +1,8 @@
-## Unreleased
+## [1.4.0] — 2026-12-21
+
+Test your own detection rules against Mirage. `mirage test` runs your Suricata and Sigma
+rules on labelled runs and reports what each rule catches, where it is noisy and which
+techniques nothing catches, locally or as a GitHub Action.
 
 ### Added
 - `mirage test --rules PATH ...`: runs your own Suricata and Sigma rules against Mirage
@@ -14,6 +18,11 @@
 - `examples/test-rules/`: example team rules (some catch, one noisy, one that misses
   although its technique runs, two that should miss) with an expectations file. CI runs
   the action on them.
+
+### Packaging
+- `.github/workflows/publish.yml`: publishing a GitHub release uploads the sdist and wheel
+  to PyPI with trusted publishing (no API token stored). It can also be run by hand from
+  the Actions tab.
 
 ### Changed
 - `mirage validate`: Sigma rules with the `windash` modifier (and other value expansions)

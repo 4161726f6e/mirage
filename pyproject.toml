@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name        = "mirage-pcap"
-version     = "1.3.0"
+version     = "1.4.0"
 description = "Labelled enterprise PCAPs, Zeek and Windows logs, and Suricata and Sigma rules that are checked to fire, for blue team training and detection engineering"
 readme      = "README.md"
 license     = { text = "MIT" }
