@@ -1,6 +1,61 @@
 ## [Unreleased]
 
+### Added
+- `mirage validate RUN...`: checks that every generated Suricata and Sigma rule loads in its
+  engine and fires on the run's own capture and logs, per rule and per ATT&CK technique,
+  using the PCAPNG and log labels as ground truth. Reports false positives, fields a rule
+  uses that the log lacks, and missing engines (as SKIPPED, never passed). Optional extra
+  `pip install ".[validate]"` adds pySigma. See docs/detection_outputs.md.
+- GitHub Actions CI (`.github/workflows/ci.yml`): tests on Python 3.10–3.13 with Suricata
+  installed, and a `validate-rules` job that generates runs and runs
+  `mirage validate --require suricata,sigma` on them.
+
+### Changed
+- Detection rules are built from what each run generated (new `mirage/detections.py`).
+  Each attack step records which generator made it and what its packets contain
+  (endpoints, DNS names, TLS server names, HTTP hosts); rules are chosen by generator,
+  not by a fixed list per ATT&CK ID. GENERIC rules describe the behavior and contain no
+  value picked for the run; SPECIFIC rules narrow the same logic to the run's hosts and
+  names. A behavior that leaves nothing an engine could see gets no rule for that engine,
+  and the rule file says why (LDAP enumeration and EternalBlue have no Sigma rule; a
+  long-interval HTTPS beacon has no GENERIC rule; a lone TLS download has no rule).
+  On the generic chain and all five built-in actors (seed 42, 40 users, 30 minutes),
+  every rule now loads and fires on its own run: Suricata 96 of 96 (was 0 of 96 loading),
+  Sigma 99 of 99 (was 46 of 104 firing).
+- Built-in actor chains now label each step by what it generates: APT29/LAPSUS/
+  VoltTyphoon LDAP enumeration is T1069.002 (was T1046), spear-phishing is T1566.002 /
+  T1566.001 (was T1110.001), MFA push-bombing is T1621 (was T1110.001), DCSync is T1003.006
+  (was T1003.001), trojanized update / exploit is T1195.002 / T1190 (was T1210). YAML
+  playbooks use each step's own `ttp:`. Windows events follow the generator too, so the
+  APT29 run no longer contains RDP brute-force 4625 events for a phishing step.
+- CI's `validate-rules` job checks the generic chain and every built-in actor.
+
 ### Fixed
+- Suricata rules are written one per line; Suricata rejected every rule because each was
+  split over several lines. Rule bodies fixed too: sticky buffers before their content
+  (`tls.sni`, `http.host`, `dns.query`), no `offset` mixed with `within`, no trailing
+  space in `http_method`, real byte patterns for the DRSUAPI, SVCCTL and DCOM activation
+  interfaces, RC4 Kerberos tickets matched on the etype field.
+- Sigma rules use the fields Mirage's logs have: SMB/LSASS/WMI rules on Sysmon and
+  Security events as written, exfil on conn.log bytes (ssl.log has none), PsExec on 7045's
+  `ImagePath`, DCSync on 4662 `Properties`, HTTP C2 on the `host` header, not on
+  `id.resp_h` (always an IP). Threshold correlations for ICMP sweep, port scan, RDP brute
+  force, Kerberoasting, MFA flooding and HTTP beaconing.
+- Zeek conn.log: the originator is the side that opened the connection (it was the
+  lower IP address, so about half the rows had their sides swapped), and `conn_state`
+  includes REJ, S0, RSTOS0 and SH like Zeek's. ssl.log fills `server_name` by parsing the
+  ClientHello (it was empty for every TLS session).
+- Packet accuracy where rules depend on it: the DCSync bind carries the real DRSUAPI
+  UUID bytes; the lsarpc pipe name is UTF-16LE as in SMB2; the WMI step binds to
+  IRemoteSCMActivator; `gen_tls`, `gen_c2_https_slow` and `gen_mfa_fatigue` write
+  well-formed ClientHellos (wrong cipher-list and handshake lengths before, so no parser
+  could read the server name). PsExec's service is `PSEXESVC`, its real name.
+- 4769 events give `IpAddress` as `::ffff:a.b.c.d` like Windows; RDP brute-force 4625
+  and sweep 5156 events name the attacker (they named a target before).
+- VoltTyphoon runs with `--mode both` crashed while writing Windows events (`string`
+  was not imported).
+- `mirage validate` matches Suricata alerts raised without a packet number (stream and
+  flow-end alerts) to the run's labels by conversation; they were counted as benign.
 - Generated `.sigma.yml` files are now valid YAML and load in pySigma. Multi-line
   detection selections were indented inconsistently, which made every rule with
   more than one field fail to parse.

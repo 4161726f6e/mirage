@@ -66,7 +66,7 @@ Realism enhancements in v3:
 """
 
 import io
-import argparse, random, struct, time, base64, math, ipaddress, sys, json, os, re, datetime, uuid, hashlib
+import argparse, random, struct, time, base64, math, ipaddress, sys, json, os, re, datetime, uuid, hashlib, string
 from datetime import datetime, timezone
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -157,6 +157,13 @@ MITRE_TAGS = {
     "llmnr_poison":  "T1557.001",# Adversary-in-the-Middle: LLMNR/NBT-NS Poisoning
     "rdp_hijack":    "T1563.002",# Remote Service Session Hijacking: RDP Hijacking
     "wmi_exec":      "T1047",    # Windows Management Instrumentation
+    "ldap_recon":    "T1069.002",# Permission Groups Discovery: Domain Groups (LDAP enumeration)
+    "dcsync":        "T1003.006",# OS Credential Dumping: DCSync
+    "mfa_fatigue":   "T1621",    # Multi-Factor Authentication Request Generation
+    "spearphish_link":       "T1566.002", # Phishing: Spearphishing Link
+    "spearphish_attachment": "T1566.001", # Phishing: Spearphishing Attachment
+    "supply_chain":  "T1195.002",# Supply Chain Compromise: Software Supply Chain
+    "exploit_public":"T1190",    # Exploit Public-Facing Application
 }
 
 # ── Dataclasses ──────────────────────────────────────────────────────────────
@@ -1089,12 +1096,14 @@ def gen_tls(pkts: list, host: Host, server_ip: str, sni: str, off: float,
     sni_ext = (b"\x00\x00" + struct.pack(">H",len(sni_b)+5) +
                struct.pack(">H",len(sni_b)+3) + b"\x00" +
                struct.pack(">H",len(sni_b)) + sni_b)
-    ch_inner = (b"\x01\x00\x00\xed" + b"\x03\x03" + rand32 +
-                b"\x20" + rand32 +
-                b"\x00\x20\x13\x01\x13\x02\x13\x03" +
-                b"\xc0\x2b\xc0\x2c\xc0\x2f\xc0\x30" +
-                b"\xcc\xa8\xcc\xa9\x00\x9e\x00\x9f" +
-                b"\x00\x9c\x00\x9d\x00\x35\x00\x2f\x01\x00" + sni_ext)
+    body = (b"\x03\x03" + rand32 +
+            b"\x20" + rand32 +
+            b"\x00\x1e\x13\x01\x13\x02\x13\x03" +                 # 15 cipher suites
+            b"\xc0\x2b\xc0\x2c\xc0\x2f\xc0\x30" +
+            b"\xcc\xa8\xcc\xa9\x00\x9e\x00\x9f" +
+            b"\x00\x9c\x00\x9d\x00\x35\x00\x2f\x01\x00" +
+            struct.pack(">H", len(sni_ext)) + sni_ext)          # extensions length, then SNI
+    ch_inner = b"\x01" + len(body).to_bytes(3, "big") + body   # handshake type + real length
     ch = b"\x16\x03\x01" + struct.pack(">H",len(ch_inner)) + ch_inner
     _rcp = _eth_ip_tcp(host.mac,dm,host.ip,server_ip,sp,443,sc,ss,_TCP_PA,_tcp_window(128),ch,vlan)
     _cp = Ether(_rcp); _cp.time = t+.05; _cp._cached_raw = _rcp
@@ -1947,7 +1956,7 @@ def gen_mimikatz(pkts: list, attacker: Host, target_ip: str, off: float,
                  gw_mac: str = "", vlan: int = 0) -> List[object]:
     sp = random.randint(49152,65535); t = off; dm = gw_mac or "ff:ff:ff:ff:ff:ff"; tagged = []
     sc, ss, _wc, _ws = _tcp_hs(pkts, attacker.ip, target_ip, sp, 445, t, attacker, dm, vlan)
-    pipe = b"\\PIPE\\lsarpc\x00"
+    pipe = "\\PIPE\\lsarpc".encode("utf-16-le") + b"\x00\x00"   # SMB2 names are UTF-16LE
     ioctl = (bytes(4) + b"\xfeSMB" + bytes(8) + b"\x00\x00\x00\x00\x0b\x00\x01\x00" +
              bytes(20) + b"\x39\x00" + bytes(2) + b"\xb0\x00\x1f\x00" +
              b"\xff\xff\xff\xff\xff\xff\xff\xff\x78\x00" +
@@ -2036,6 +2045,9 @@ class AttackEvent:
     pkt_count:   int
     wireshark_filter: str
     analyst_notes:    str
+    # What produced the step and what its packets contain (rules are built from these)
+    behaviors:        list = field(default_factory=list)
+    observed:         dict = field(default_factory=dict)
 
 @dataclass
 class AttackContext:
@@ -2440,7 +2452,8 @@ def build_enterprise(
         attack_ctx.hosts       = list(all_hosts)     # full host list for IP resolution
 
         def tag(raw_pkts: list, phase: str, ttp_key: str,
-                note: str = "", ws_filter: str = "", analyst_note: str = "") -> None:
+                note: str = "", ws_filter: str = "", analyst_note: str = "",
+                behaviors: list = None) -> None:
             ttp = MITRE_TAGS.get(ttp_key, "")
             srcs = set(); dsts = set(); protos = set()
             for p in raw_pkts:
@@ -2473,6 +2486,8 @@ def build_enterprise(
                     pkt_count=len(raw_pkts),
                     wireshark_filter=ws_filter,
                     analyst_notes=analyst_note,
+                    behaviors=behaviors or [_det.KEY_BEHAVIOR.get(ttp_key, ttp_key)],
+                    observed=_det.observe(raw_pkts),
                 ))
 
         mal_pkts: list = []
@@ -2935,6 +2950,8 @@ def write_pcapng(labeled: List[LabeledPacket], output: str, topo: dict,
                     "pkt_count": e.pkt_count,
                     "description": e.description,
                     "wireshark_filter": e.wireshark_filter,
+                    "behaviors": list(getattr(e, "behaviors", []) or []),
+                    "observed": getattr(e, "observed", {}) or {},
                 }
                 for e in ctx.events
             ]
@@ -3859,7 +3876,8 @@ def blend_pcap(
         targets = [f"{ws_pref}{i}" for i in rng.sample(range(10, 100), 6)]
 
         def tag_attack(raw_pkts: list, phase: str, ttp_key: str,
-                       note: str = "", ws_filter: str = "", analyst_note: str = "") -> None:
+                       note: str = "", ws_filter: str = "", analyst_note: str = "",
+                       behaviors: list = None) -> None:
             ttp = MITRE_TAGS.get(ttp_key, "")
             srcs: set = set(); dsts: set = set(); protos: set = set()
             for p in raw_pkts:
@@ -3892,6 +3910,8 @@ def blend_pcap(
                     pkt_count=len(raw_pkts),
                     wireshark_filter=ws_filter,
                     analyst_notes=analyst_note,
+                    behaviors=behaviors or [_det.KEY_BEHAVIOR.get(ttp_key, ttp_key)],
+                    observed=_det.observe(raw_pkts),
                 ))
 
         # Scaled attack chain matching the source capture window
@@ -4036,7 +4056,9 @@ def blend_pcap(
                  "src_ip": e.src_ip, "dst_ip": e.dst_ip,
                  "pkt_count": e.pkt_count,
                  "description": e.description,
-                 "wireshark_filter": e.wireshark_filter}
+                 "wireshark_filter": e.wireshark_filter,
+                 "behaviors": list(getattr(e, "behaviors", []) or []),
+                 "observed": getattr(e, "observed", {}) or {}}
                 for e in ctx.events
             ],
         }
@@ -4263,8 +4285,10 @@ def execute_playbook_chain(labeled, attacker, pivot, targets, topo,
     if not _GENERATOR_REGISTRY:
         _build_generator_registry()
 
-    def tag(raw_pkts, phase, mitre_key, note="", ws_filter="", analyst_note=""):
-        ttp = MITRE_TAGS.get(mitre_key, "")
+    def tag(raw_pkts, phase, mitre_key, note="", ws_filter="", analyst_note="",
+            ttp="", generators=()):
+        # The step's own `ttp:` is the label; mitre_key is only a fallback for old playbooks
+        ttp = ttp or MITRE_TAGS.get(mitre_key, "")
         srcs: set = set(); dsts: set = set(); protos: set = set()
         for p in raw_pkts:
             if p.haslayer("IP"): srcs.add(p["IP"].src); dsts.add(p["IP"].dst)
@@ -4281,7 +4305,10 @@ def execute_playbook_chain(labeled, attacker, pivot, targets, topo,
                 description=note, src_ip=", ".join(sorted(srcs)[:3]),
                 dst_ip=", ".join(sorted(dsts)[:4]), proto=", ".join(sorted(protos)[:3]),
                 pkt_count=len(raw_pkts), wireshark_filter=ws_filter,
-                analyst_notes=analyst_note))
+                analyst_notes=analyst_note,
+                behaviors=(_det.behaviors_for_generators(generators)
+                           or [_det.KEY_BEHAVIOR.get(mitre_key, mitre_key)]),
+                observed=_det.observe(raw_pkts)))
 
     offs = profile.phase_offsets
     def pt(k, fb=0.1):
@@ -4315,6 +4342,7 @@ def execute_playbook_chain(labeled, attacker, pivot, targets, topo,
 
         print(f"  [*] Phase: {phase} — {note[:70]}")
         raw: list = []
+        used_generators: list = []
 
         for step in steps:
             gen_name = step.get("generator", "")
@@ -4349,6 +4377,7 @@ def execute_playbook_chain(labeled, attacker, pivot, targets, topo,
                 params["qtype"] = "A"
 
             t_call = phase_t + t_offset
+            n_before = len(raw)
 
             # Filter params to only those accepted by the generator
             import inspect as _inspect
@@ -4407,9 +4436,13 @@ def execute_playbook_chain(labeled, attacker, pivot, targets, topo,
                 # dst_key is a literal IP
                 gen_fn(raw, actor, dst_key, t_call, gw_mac=gw, vlan=vlan, **_safe_params)
 
+            if len(raw) > n_before and gen_name not in used_generators:
+                used_generators.append(gen_name)
+
         if raw:
             tag(raw, phase, mitre_key, note=note, ws_filter=ws_filter,
-                analyst_note=analyst)
+                analyst_note=analyst, ttp=str(phase_def.get("ttp", "") or ""),
+                generators=used_generators)
 
 
 
@@ -4523,6 +4556,12 @@ THREAT_ACTOR_PROFILES["LAPSUS"] = ThreatActorProfile(
 )
 
 
+def _uuid_bytes_le(u: str) -> bytes:
+    """A DCE/RPC interface UUID as it appears in a bind (first three fields little-endian)."""
+    import uuid as _u
+    return _u.UUID(u).bytes_le
+
+
 def gen_ldap_recon(pkts, attacker, off, topo, vlan=0):
     """Quiet LDAP enumeration (APT29/VoltTyphoon — no port scan noise)."""
     t=off; dc=topo["dc_ip"]; dc_mac=topo.get("dc_mac","00:50:56:aa:bb:cc"); tagged=[]
@@ -4552,7 +4591,8 @@ def gen_dcsync(pkts, attacker, dc_ip, off, gw_mac="", vlan=0):
     t=off; dm=gw_mac or "ff:ff:ff:ff:ff:ff"; tagged=[]
     sp=random.randint(49152,65535)
     sc,ss,_wc,_ws=_tcp_hs(pkts,attacker.ip,dc_ip,sp,445,t,attacker,dm,vlan)
-    drsuapi_uuid=bytes.fromhex("3542513e064b11d1ab0400c04fc2dcd2")
+    # DRSUAPI e3514235-4b06-11d1-ab04-00c04fc2dcd2, encoded little-endian as on the wire
+    drsuapi_uuid=_uuid_bytes_le("e3514235-4b06-11d1-ab04-00c04fc2dcd2")
     bind=(b"\x05\x00\x0b\x03\x10\x00\x00\x00\xd0\x16\x00\x00\x00\x00\x10\x00"
           b"\x00\x00\x10\x00\x00\x00\x01\x00\x00\x00\x00\x00"+drsuapi_uuid+
           b"\x04\x00\x00\x00\x04\x5d\x88\x8a\xeb\x1c\xc9\x11"
@@ -4578,8 +4618,13 @@ def gen_wmi_exec(pkts, attacker, target_ip, off, gw_mac="", vlan=0):
     t=off; dm=gw_mac or "ff:ff:ff:ff:ff:ff"; tagged=[]
     sp1=random.randint(49152,65535)
     sc1,ss1,_wc,_ws=_tcp_hs(pkts,attacker.ip,target_ip,sp1,135,t,attacker,dm,vlan)
-    epm=(b"\x05\x00\x0b\x03\x10\x00\x00\x00\x74\x00\x00\x00\x01\x00\x00\x00"
-         b"\xb8\x10\xb8\x10\x00\x00\x01\x00"+bytes(40))
+    # DCE/RPC bind to IRemoteSCMActivator (DCOM remote activation, how WMI starts remotely)
+    ctx_item=(b"\x00\x00\x01\x00"+_uuid_bytes_le("000001a0-0000-0000-c000-000000000046")+
+              b"\x00\x00\x00\x00"+_uuid_bytes_le("8a885d04-1ceb-11c9-9fe8-08002b104860")+
+              b"\x02\x00\x00\x00")
+    epm=(b"\x05\x00\x0b\x03\x10\x00\x00\x00"+struct.pack("<H",16+12+len(ctx_item))+
+         b"\x00\x00\x01\x00\x00\x00"
+         b"\xb8\x10\xb8\x10\x00\x00\x00\x00\x01\x00\x00\x00"+ctx_item)
     ep=(_eth(attacker.mac,dm,vlan)/_ip(attacker.ip,target_ip,attacker.os_ttl)/
         TCP(sport=sp1,dport=135,flags="PA",seq=sc1,ack=ss1,window=_tcp_window(attacker.os_ttl))/Raw(load=epm))
     ep.time=t+.05; pkts.append(ep); tagged.append(ep); sc1+=len(epm)
@@ -4615,11 +4660,7 @@ def gen_mfa_fatigue(pkts, attacker, target_ip, off, gw_mac="", vlan=0):
         cur=t+i*random.uniform(3.0,12.0); sp=random.randint(49152,65535)
         sc,ss,_wc,_ws=_tcp_hs(pkts,attacker.ip,target_ip,sp,443,cur,attacker,dm,vlan)
         sni=b"login.microsoftonline.com"
-        chi=(b"\x01\x00\x01\x00\x03\x03"+bytes(random.randint(0,255) for _ in range(32))+
-             b"\x20"+bytes(random.randint(0,255) for _ in range(32))+
-             b"\x00\x04\x13\x01\x13\x03\x01\x00\x00\x00\x00"+
-             bytes([0,len(sni)+5,0,len(sni)+3,0,0,len(sni)])+sni)
-        ch=b"\x16\x03\x01"+len(chi).to_bytes(2,"big")+chi
+        ch=_client_hello(sni)
         rp=(_eth(attacker.mac,dm,vlan)/_ip(attacker.ip,target_ip,attacker.os_ttl)/
             TCP(sport=sp,dport=443,flags="PA",seq=sc,ack=ss,window=_tcp_window(attacker.os_ttl))/Raw(load=ch))
         rp.time=cur+.05; pkts.append(rp); tagged.append(rp); sc+=len(ch)
@@ -4630,6 +4671,19 @@ def gen_mfa_fatigue(pkts, attacker, target_ip, off, gw_mac="", vlan=0):
         sr.time=cur+jit(.150); pkts.append(sr); tagged.append(sr); ss+=rs+5
         _tcp_fin(pkts,attacker.ip,target_ip,sp,443,sc,ss,cur+.5,attacker,dm,vlan)
     return tagged
+
+
+def _client_hello(sni: bytes) -> bytes:
+    """A well-formed TLS 1.3 ClientHello record carrying one server_name extension."""
+    rand=bytes(random.randint(0,255) for _ in range(32))
+    sid=bytes(random.randint(0,255) for _ in range(32))
+    name=struct.pack(">BH",0,len(sni))+sni
+    ext_sni=b"\x00\x00"+struct.pack(">H",len(name)+2)+struct.pack(">H",len(name))+name
+    exts=ext_sni+b"\x00\x2b\x00\x03\x02\x03\x04"          # supported_versions: TLS 1.3
+    body=(b"\x03\x03"+rand+b"\x20"+sid+b"\x00\x04\x13\x01\x13\x03\x01\x00"+
+          struct.pack(">H",len(exts))+exts)
+    hs=b"\x01"+len(body).to_bytes(3,"big")+body
+    return b"\x16\x03\x01"+struct.pack(">H",len(hs))+hs
 
 
 def gen_slow_dns_c2(pkts, attacker, off, topo, vlan=0,
@@ -4664,11 +4718,7 @@ def gen_c2_https_slow(pkts, attacker, c2_ip, off, gw_mac="", vlan=0,
         cur=t+i*interval_s+jit_s; sp=random.randint(49152,65535)
         sc,ss,_wc,_ws=_tcp_hs(pkts,attacker.ip,c2_ip,sp,443,cur,attacker,dm,vlan)
         sni=random.choice([b"cdn-updates.azureedge.net",b"telemetry.microsoft.com",b"api.software-updates.io"])
-        chi=(b"\x01\x00\x01\x00\x03\x03"+bytes(random.randint(0,255) for _ in range(32))+
-             b"\x20"+bytes(random.randint(0,255) for _ in range(32))+
-             b"\x00\x04\x13\x01\x13\x03\x01\x00\x00\x00\x00"+
-             bytes([0,len(sni)+5,0,len(sni)+3,0,0,len(sni)])+sni)
-        ch=b"\x16\x03\x01"+len(chi).to_bytes(2,"big")+chi
+        ch=_client_hello(sni)
         rp=(_eth(attacker.mac,dm,vlan)/_ip(attacker.ip,c2_ip,attacker.os_ttl)/
             TCP(sport=sp,dport=443,flags="PA",seq=sc,ack=ss,window=_tcp_window(attacker.os_ttl))/Raw(load=ch))
         rp.time=cur+.05; pkts.append(rp); tagged.append(rp); sc+=len(ch)
@@ -4687,7 +4737,7 @@ def build_threat_actor_chain(labeled, attacker, pivot, targets, topo,
                              c2_ip, ws_prefix, gw_ext, rng):
     """Execute a threat actor profile TTP chain against the topology."""
 
-    def tag(raw_pkts, phase, ttp_key, note="", ws_filter="", analyst_note=""):
+    def tag(raw_pkts, phase, ttp_key, note="", ws_filter="", analyst_note="", behaviors=None):
         ttp=MITRE_TAGS.get(ttp_key,""); srcs=set(); dsts=set(); protos=set()
         for p in raw_pkts:
             if p.haslayer("IP"): srcs.add(p["IP"].src); dsts.add(p["IP"].dst)
@@ -4703,7 +4753,9 @@ def build_threat_actor_chain(labeled, attacker, pivot, targets, topo,
                 timestamp=float(raw_pkts[0].time),phase=phase,ttp=ttp,
                 description=note,src_ip=", ".join(sorted(srcs)[:3]),
                 dst_ip=", ".join(sorted(dsts)[:4]),proto=", ".join(sorted(protos)[:3]),
-                pkt_count=len(raw_pkts),wireshark_filter=ws_filter,analyst_notes=analyst_note))
+                pkt_count=len(raw_pkts),wireshark_filter=ws_filter,analyst_notes=analyst_note,
+                behaviors=behaviors or [_det.KEY_BEHAVIOR.get(ttp_key, ttp_key)],
+                observed=_det.observe(raw_pkts)))
 
     offs=profile.phase_offsets
     def pt(k,fb=0.1): return abs_t(offs.get(k,fb)*1800)
@@ -4715,7 +4767,7 @@ def build_threat_actor_chain(labeled, attacker, pivot, targets, topo,
     if profile.recon_method=="passive_ldap":
         print("  [*] Recon: Passive LDAP (quiet)")
         raw=[]; gen_ldap_recon(raw,attacker,pt("recon",0.02),topo,get_vlan(attacker))
-        tag(raw,"recon","nmap_syn",
+        tag(raw,"recon","ldap_recon",
             note=f"{profile.name} LDAP recon: admin enum, Kerberoastable SPNs, domain trusts, delegation",
             ws_filter=f"ldap and ip.src=={attacker.ip}",
             analyst_note="Quiet LDAP: rapid SearchRequests for (adminCount=1), (servicePrincipalName=*) "
@@ -4739,7 +4791,9 @@ def build_threat_actor_chain(labeled, attacker, pivot, targets, topo,
                 vlan=get_vlan(pivot),suppress_cached=False)
         gen_tls(raw,pivot,c2_ip,f"docs.sharepoint-{_dns_label(6)}.com",
                 pt("initial_access",0.05)+0.5,gw_mac=get_gw_mac(pivot),vlan=get_vlan(pivot))
-        tag(raw,"initial_access","rdp_brute",
+        tag(raw,"initial_access",
+            "spearphish_attachment" if profile.initial_access_ttp=="spearphish_macro" else "spearphish_link",
+            behaviors=["dns_lookup","tls_session"],
             note=f"{profile.name} spear-phish -> lookalike SharePoint domain -> HTTPS payload",
             ws_filter=f"ssl and ip.dst=={c2_ip} and ip.src=={pivot.ip}",
             analyst_note="Spear-phish: DNS for lookalike domain then immediate HTTPS. "
@@ -4747,7 +4801,7 @@ def build_threat_actor_chain(labeled, attacker, pivot, targets, topo,
     elif profile.initial_access_ttp=="mfa_fatigue":
         print("  [*] Initial access: MFA push-bomb")
         raw=[]; gen_mfa_fatigue(raw,attacker,c2_ip,pt("initial_access",0.02),gw_ext,0)
-        tag(raw,"initial_access","rdp_brute",
+        tag(raw,"initial_access","mfa_fatigue",
             note=f"{profile.name} MFA push-bomb: 8-15 auth attempts to Azure AD",
             ws_filter=f"ssl and ip.src=={attacker.ip} and ip.dst=={c2_ip}",
             analyst_note="Rapid repeated HTTPS POST to login.microsoftonline.com/okta. "
@@ -4755,7 +4809,9 @@ def build_threat_actor_chain(labeled, attacker, pivot, targets, topo,
     else:
         raw=[]; gen_tls(raw,attacker,c2_ip,f"update-{_dns_label(5)}.com",
                         pt("initial_access",0.03),gw_mac=gw_ext,vlan=0)
-        tag(raw,"initial_access","eternalblue",
+        tag(raw,"initial_access",
+            "supply_chain" if profile.initial_access_ttp=="trojanized_update" else "exploit_public",
+            behaviors=["tls_session"],
             note=f"{profile.name}: {profile.initial_access_desc[:80]}",
             ws_filter=f"ssl and ip.src=={attacker.ip}")
 
@@ -4765,7 +4821,7 @@ def build_threat_actor_chain(labeled, attacker, pivot, targets, topo,
         raw=[]; gen_slow_dns_c2(raw,pivot,pt("command_and_control",0.08),topo,
             vlan=get_vlan(pivot),interval_s=min(profile.beacon_interval_s,600),
             jitter_pct=profile.beacon_jitter_pct,count=4)
-        tag(raw,"command_and_control","dns_tunnel",
+        tag(raw,"command_and_control","dns_tunnel",behaviors=["slow_dns_c2"],
             note=f"{profile.name} slow DNS C2: TXT at {profile.beacon_interval_s}s ±{int(profile.beacon_jitter_pct*100)}%",
             ws_filter=f"dns.qry.type==16 and ip.src=={pivot.ip}",
             analyst_note="Infrequent TXT beacons evade volumetric. "
@@ -4776,7 +4832,7 @@ def build_threat_actor_chain(labeled, attacker, pivot, targets, topo,
             gw_mac=get_gw_mac(pivot),vlan=get_vlan(pivot),
             interval_s=min(profile.beacon_interval_s,900),
             jitter_pct=profile.beacon_jitter_pct,count=5,ua=ua)
-        tag(raw,"command_and_control","http_c2",
+        tag(raw,"command_and_control","http_c2",behaviors=["https_c2"],
             note=f"{profile.name} HTTPS beacon {profile.beacon_interval_s}s ±{int(profile.beacon_jitter_pct*100)}% to {c2_ip}",
             ws_filter=f"ssl and ip.src=={pivot.ip} and ip.dst=={c2_ip}",
             analyst_note=f"Long interval beacon. Use ML periodicity or hunt "
@@ -4788,7 +4844,7 @@ def build_threat_actor_chain(labeled, attacker, pivot, targets, topo,
         print("       -> DCSync")
         raw=[]; gen_dcsync(raw,pivot,topo["dc_ip"],pt("credential_access",0.20),
                            get_gw_mac(pivot),get_vlan(pivot))
-        tag(raw,"credential_access","mimikatz",
+        tag(raw,"credential_access","dcsync",
             note=f"{profile.name} DCSync DRSGetNCChanges -> krbtgt hash -> Golden Ticket capability",
             ws_filter=f"dcerpc and ip.src=={pivot.ip} and ip.dst=={topo['dc_ip']}",
             analyst_note="DCSync: DRSUAPI (UUID e3514235-...) BIND from non-DC workstation. "
@@ -4867,145 +4923,45 @@ def build_threat_actor_chain(labeled, attacker, pivot, targets, topo,
 
 
 
-# ── TTP → detection knowledge base ───────────────────────────────────────────
-_TTP_KNOWLEDGE: dict = {
-    "T1018":       {"sigma_logsource": {"product":"zeek","category":"conn"},
-                    "sigma_specific":  "proto: icmp\n            orig_h: '{attacker_ip}'",
-                    "sigma_generic":   "proto: icmp\n            orig_pkts|gte: 20",
-                    "sigma_fp":        "Authorized network audits. Verify source subnet.",
-                    "suricata_proto":"icmp","suricata_dst_port":"any","suricata_content":[],
-                    "suricata_options":'threshold: type both, track by_src, count 15, seconds 10;',
-                    "event_ids":[]},
-    "T1046":       {"sigma_logsource": {"product":"zeek","category":"conn"},
-                    "sigma_specific":  "orig_h: '{attacker_ip}'\n            history|re: '^S+$'",
-                    "sigma_generic":   "history|re: '^S+$'\n            orig_pkts|gte: 15",
-                    "sigma_fp":        "Authorized Nmap. Correlate with change-management window.",
-                    "suricata_proto":"tcp","suricata_dst_port":"any","suricata_content":[],
-                    "suricata_options":'flags: S; threshold: type threshold, track by_src, count 15, seconds 5; flow: stateless;',
-                    "event_ids":[]},
-    "T1110.001":   {"sigma_logsource": {"product":"windows","service":"security"},
-                    "sigma_specific":  "EventID: 4625\n            LogonType: 10\n            IpAddress: '{attacker_ip}'",
-                    "sigma_generic":   "EventID: 4625\n            LogonType: 10",
-                    "sigma_correlation": {"group_by": ["IpAddress"], "timespan": "1m", "gt": 5},
-                    "sigma_fp":        "Users with forgotten passwords. Threshold > 5 in 60s.",
-                    "suricata_proto":"tcp","suricata_dst_port":"3389","suricata_content":[],
-                    "suricata_options":'threshold: type both, track by_src, count 5, seconds 60; flags: S;',
-                    "event_ids":[4625,4740]},
-    "T1210":       {"sigma_logsource": {"product":"zeek","category":"smb_files"},
-                    "sigma_specific":  "id.resp_h: '{target_ip}'",
-                    "sigma_generic":   "action: smb1_negotiate",
-                    "sigma_fp":        "Legacy SMB1 devices. Investigate ANY SMB1 negotiate.",
-                    "suricata_proto":"tcp","suricata_dst_port":"445",
-                    "suricata_content":[r'content:"|ff 53 4d 42|"; depth:8; offset:4;'],
-                    "suricata_options":'flow: to_server, established; classtype: attempted-admin;',
-                    "event_ids":[]},
-    "T1558.003":   {"sigma_logsource": {"product":"windows","service":"security"},
-                    "sigma_specific":  "EventID: 4769\n            TicketEncryptionType: '0x17'\n            IpAddress: '{pivot_ip}'",
-                    "sigma_generic":   "EventID: 4769\n            TicketEncryptionType: '0x17'",
-                    "sigma_correlation": {"group_by": ["IpAddress"], "timespan": "10s", "gt": 3},
-                    "sigma_fp":        "Legacy apps enforcing RC4. Check TicketEncryptionType.",
-                    "suricata_proto":"udp","suricata_dst_port":"88",
-                    "suricata_content":[r'content:"|6c|"; depth:1;', r'content:"|17 00|"; distance:30; within:40;'],
-                    "suricata_options":'threshold: type threshold, track by_src, count 3, seconds 10;',
-                    "event_ids":[4769]},
-    "T1003.001":   {"sigma_logsource": {"product":"windows","service":"sysmon"},
-                    "sigma_specific":  "EventID: 10\n            TargetImage|endswith: '\\\\lsass.exe'",
-                    "sigma_generic":   "EventID: 10\n            TargetImage|endswith: '\\\\lsass.exe'\n            GrantedAccess|contains: ['0x1010','0x1410']",
-                    "sigma_fp":        "AV/EDR accessing lsass. Check SourceImage.",
-                    "suricata_proto":"tcp","suricata_dst_port":"445",
-                    "suricata_content":[r'content:"|5c 00 50 00 49 00 50 00 45 00 5c|"; nocase;'],
-                    "suricata_options":'flow: to_server, established; classtype: attempted-admin;',
-                    "event_ids":[10]},
-    "T1550.002":   {"sigma_logsource": {"product":"windows","service":"security"},
-                    "sigma_specific":  "EventID: 4624\n            LogonType: 3\n            AuthenticationPackageName: NTLM\n            IpAddress: '{pivot_ip}'",
-                    "sigma_generic":   "EventID: 4624\n            LogonType: 3\n            AuthenticationPackageName: NTLM",
-                    "sigma_fp":        "Legitimate NTLM logons. Corroborate with workstation-to-workstation direction.",
-                    "suricata_proto":"tcp","suricata_dst_port":"445",
-                    "suricata_content":[r'content:"NTLMSSP"; offset:0; depth:8;'],
-                    "suricata_options":'flow: to_server, established; classtype: policy-violation;',
-                    "event_ids":[4624,4648]},
-    "T1569.002":   {"sigma_logsource": {"product":"windows","service":"system"},
-                    "sigma_specific":  "EventID: 7045\n            ServiceName: PSEXECSVC",
-                    "sigma_generic":   "EventID: 7045\n            ServiceFileName|contains: ['PSEXECSVC','admin$']",
-                    "sigma_fp":        "Authorized IT remote management.",
-                    "suricata_proto":"tcp","suricata_dst_port":"445",
-                    "suricata_content":[r'content:"PSEXECSVC"; nocase;'],
-                    "suricata_options":'flow: to_server, established; classtype: attempted-admin;',
-                    "event_ids":[7045,4697,4688]},
-    "T1071.001":   {"sigma_logsource": {"product":"zeek","category":"http"},
-                    "sigma_specific":  "id.orig_h: '{pivot_ip}'\n            id.resp_h: '{c2_ip}'",
-                    "sigma_generic":   "id.resp_h|re: '^(\\d{1,3}\\.){3}\\d{1,3}$'\n            uri|contains: ['/updates/','/push','/api/telemetry']",
-                    "sigma_fp":        "Legitimate analytics. Key: raw IP as Host, not hostname.",
-                    "suricata_proto":"http","suricata_dst_port":"80",
-                    "suricata_content":[r'content: "GET "; http_method;'],
-                    "suricata_options":'flow: to_server, established; threshold: type both, track by_src, count 5, seconds 600;',
-                    "event_ids":[]},
-    "T1071.004":   {"sigma_logsource": {"product":"zeek","category":"dns"},
-                    "sigma_specific":  "id.orig_h: '{pivot_ip}'\n            qtype_name: 'TXT'",
-                    "sigma_generic":   "qtype_name: 'TXT'\n            query|re: '^[a-z2-7]{20,}\\.'",
-                    "sigma_fp":        "SPF/DKIM TXT lookups. Suspicious: long base32 subdomain from workstation.",
-                    "suricata_proto":"udp","suricata_dst_port":"53",
-                    "suricata_content":[r'content:"|00 10|"; offset:2; within:4;'],
-                    "suricata_options":'dsize: >80; threshold: type threshold, track by_src, count 5, seconds 60;',
-                    "event_ids":[]},
-    "T1041":       {"sigma_logsource": {"product":"zeek","category":"ssl"},
-                    "sigma_specific":  "id.orig_h: '{pivot_ip}'\n            id.resp_h: '{c2_ip}'\n            orig_bytes|gte: 50000",
-                    "sigma_generic":   "id.resp_p: 443\n            id.resp_h|re: '^(\\d{1,3}\\.){3}\\d{1,3}$'\n            orig_bytes|gte: 100000",
-                    "sigma_fp":        "Cloud backup, Windows Update. Correlate: raw IP + high outbound.",
-                    "suricata_proto":"tcp","suricata_dst_port":"443",
-                    "suricata_content":[r'content:"|17 03 03|"; depth:3;'],
-                    "suricata_options":'flow: to_server, established; dsize: >1400; threshold: type both, track by_src, count 20, seconds 60;',
-                    "event_ids":[]},
-    "T1003.006":   {"sigma_logsource": {"product":"windows","service":"security"},
-                    "sigma_specific":  "EventID: 4662\n            ObjectType: 'domainDNS'\n            Properties|contains: '1131f6aa-9c07-11d1-f79f-00c04fc2dcd2'",
-                    "sigma_generic":   "EventID: 4662\n            ObjectType: 'domainDNS'\n            Properties|contains: ['1131f6aa','1131f6ad']",
-                    "sigma_fp":        "DC-to-DC replication. SubjectUserSid must NOT be a computer ($).",
-                    "suricata_proto":"tcp","suricata_dst_port":"445",
-                    "suricata_content":[r'content:"|e3 51 42 e3 35 12 d1 11 f7 9f 00 c0 4f c2 dc d2|";'],
-                    "suricata_options":'flow: to_server, established; classtype: attempted-recon;',
-                    "event_ids":[4662]},
-    "T1047":       {"sigma_logsource": {"product":"windows","service":"sysmon"},
-                    "sigma_specific":  "EventID: 1\n            ParentImage|endswith: '\\\\WmiPrvSE.exe'",
-                    "sigma_generic":   "EventID: 1\n            ParentImage|endswith: '\\\\WmiPrvSE.exe'\n            Image|endswith: ['\\\\cmd.exe','\\\\powershell.exe']",
-                    "sigma_fp":        "WMI monitoring tools. Focus on cmd/powershell spawned by WmiPrvSE.",
-                    "suricata_proto":"tcp","suricata_dst_port":"135",
-                    "suricata_content":[r'content:"|05 00 0b 03|"; depth:4;'],
-                    "suricata_options":'flow: to_server, established;',
-                    "event_ids":[1,3]},
-    "T1621":       {"sigma_logsource": {"product":"windows","service":"security"},
-                    "sigma_specific":  "EventID: 4625\n            LogonType: 3\n            IpAddress: '{attacker_ip}'",
-                    "sigma_generic":   "EventID: 4625",
-                    "sigma_correlation": {"group_by": ["IpAddress"], "timespan": "10m", "gt": 5},
-                    "sigma_fp":        "Users with bad passwords. Count > 5 in 10 min from same IP.",
-                    "suricata_proto":"tcp","suricata_dst_port":"443",
-                    "suricata_content":[r'content:"login.microsoftonline.com"; nocase; tls.sni;'],
-                    "suricata_options":'threshold: type threshold, track by_src, count 8, seconds 600; flow: to_server;',
-                    "event_ids":[4625]},
+# ── Detection rules: built from what the run generated (see mirage/detections.py) ─
+from mirage import detections as _det
+
+# Windows Event IDs Mirage writes for each technique (for the rules guide)
+_TTP_EVENT_IDS: dict = {
+    "T1110.001": [4625, 4740], "T1558.003": [4769], "T1003.001": [10, 4656],
+    "T1550.002": [4624, 4648], "T1569.002": [7045, 4697, 4688], "T1003.006": [4662],
+    "T1047": [1, 4688], "T1621": [4625], "T1071.001": [3, 5156], "T1071.004": [22, 3],
+    "T1041": [3, 11, 5156],
 }
 
 
-def _sigma_uid() -> str:
-    """Generate a UUID4 for a Sigma rule id field."""
-    return str(uuid.UUID(int=random.getrandbits(128), version=4))
+def _det_ctx(ctx: "AttackContext") -> "_det.Ctx":
+    hostnames = {h.ip: h.hostname for h in (ctx.hosts or []) if getattr(h, "ip", "")}
+    return _det.Ctx(attacker_ip=ctx.attacker_ip or "", pivot_ip=ctx.pivot_ip or "",
+                    c2_ip=ctx.c2_ip or "", dc_ip=ctx.dc_ip or "", pivot_user=ctx.pivot_user or "",
+                    hostnames=hostnames)
 
 
-def _sigma_selection(fragment: str, indent: int = 8) -> str:
-    """Re-indent a multi-line detection fragment so every field sits at the same level.
+def _det_groups(ctx: "AttackContext") -> list:
+    """Rule groups for the run: one per (technique, behavior), in the order they happened."""
+    groups = _det.merge_lookalike_groups(_det.groups_from_events(ctx.events))
+    return sorted(groups, key=lambda g: g.timestamp)
 
-    Knowledge-base fragments are written with "\n" plus arbitrary indentation; in YAML a
-    more-indented line is a continuation of the previous scalar, not a new key.
-    """
-    pad = "\n" + " " * indent
-    return pad.join(line.strip() for line in fragment.splitlines() if line.strip())
+
+def _det_rng(ctx: "AttackContext") -> random.Random:
+    # A private RNG: rule ids are stable for a seed and do not shift the run's own randomness
+    return random.Random(f"mirage-rules-{ctx.seed}-{ctx.threat_actor}")
 
 
 def generate_sigma_rules(ctx: "AttackContext", output_base: str) -> str:
-    """Generate Sigma detection rules from attack event metadata.
+    """Generate Sigma rules from what the run generated.
 
     Writes two files:
-      <output_base>.sigma.yml    — one rule block per unique TTP phase
+      <output_base>.sigma.yml    — SPECIFIC and GENERIC rules (and threshold correlations)
       <output_base>_rules.md     — human-readable guide with analyst notes
 
+    Rules are chosen by the behavior each attack step recorded (which generator made it)
+    and use the field names of the logs Mirage writes (Zeek TSV, Windows/Sysmon NDJSON).
     Returns the path to the .sigma.yml file.
     """
     import datetime, os
@@ -5016,201 +4972,123 @@ def generate_sigma_rules(ctx: "AttackContext", output_base: str) -> str:
     sigma_path = output_base.replace(".pcapng","").replace(".pcap","") + ".sigma.yml"
     guide_path = output_base.replace(".pcapng","").replace(".pcap","") + "_rules.md"
 
-    # Build template vars from ctx
-    # For attacker IP: use first src from recon events
-    attacker_ip = ctx.attacker_ip or "ATTACKER_IP"
-    pivot_ip    = ctx.pivot_ip    or "PIVOT_IP"
-    c2_ip       = ctx.c2_ip       or "C2_IP"
-    dc_ip       = ctx.dc_ip       or "DC_IP"
-    # Pull one target from first scan event
-    target_ip = ctx.targets[0] if ctx.targets else "TARGET_IP"
-    # Lookalike domain from description of initial_access event
-    lookalike_domain = "sharepoint-update"
-    for ev in ctx.events:
-        if ev.phase == "initial_access" and "sharepoint" in (ev.description or "").lower():
-            import re
-            m = re.search(r'sharepoint-[\w-]+\.com', ev.description or "")
-            if m: lookalike_domain = m.group(0); break
-    subnet_prefix = ".".join(pivot_ip.split(".")[:3]) + "." if pivot_ip != "PIVOT_IP" else "10.0."
-
-    def _resolve(tmpl: str) -> str:
-        return (tmpl
-            .replace("{attacker_ip}", attacker_ip)
-            .replace("{pivot_ip}", pivot_ip)
-            .replace("{c2_ip}", c2_ip)
-            .replace("{dc_ip}", dc_ip)
-            .replace("{target_ip}", target_ip)
-            .replace("{subnet_prefix}", subnet_prefix)
-            .replace("{lookalike_domain}", lookalike_domain))
-
-    # Deduplicate events by TTP (keep richest description)
-    seen_ttps = {}
-    for ev in ctx.events:
-        ttp = ev.ttp
-        if ttp not in seen_ttps or ev.pkt_count > seen_ttps[ttp].pkt_count:
-            seen_ttps[ttp] = ev
-
+    dctx = _det_ctx(ctx)
+    rng = _det_rng(ctx)
     generated_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     actor = ctx.threat_actor or "Generic"
     pcap_name = os.path.basename(output_base)
 
-    sigma_lines  = []
-    guide_lines  = []
-
-    sigma_lines += [
-        f"# Sigma rules auto-generated by Mirage",
+    out = [
+        "# Sigma rules auto-generated by Mirage",
         f"# Source PCAP : {pcap_name}",
         f"# Threat actor: {actor}",
         f"# Generated   : {generated_at}",
-        f"# Attacker IP : {attacker_ip}",
-        f"# Pivot IP    : {pivot_ip}",
-        f"# C2 IP       : {c2_ip}",
-        f"# DC IP       : {dc_ip}",
-        f"#",
-        f"# Two rule variants per TTP:",
-        f"#   SPECIFIC  - matches only this capture (real IPs from the run)",
-        f"#   GENERIC   - matches any instance of this TTP class (production-ready)",
-        f"",
+        f"# Attacker IP : {ctx.attacker_ip or '-'}",
+        f"# Pivot IP    : {ctx.pivot_ip or '-'}",
+        f"# C2 IP       : {ctx.c2_ip or '-'}",
+        f"# DC IP       : {ctx.dc_ip or '-'}",
+        "#",
+        "# Rules are built from what this run generated, per attack step:",
+        "#   SPECIFIC  - the detection narrowed to this capture's hosts, names or accounts",
+        "#   GENERIC   - the behavior itself, with no value picked at random for this run",
+        "#   THRESHOLD - a correlation that turns a GENERIC building block into an alert",
+        "# Field names follow the logs Mirage writes next to this file.",
+        "",
     ]
-
-    guide_lines += [
+    guide = [
         f"# Detection rules guide — {pcap_name}",
-        f"",
+        "",
         f"Generated at: {generated_at}",
         f"Threat actor: **{actor}**",
-        f"",
-        f"| Phase | TTP | Wireshark filter | Sigma logsource |",
-        f"|-------|-----|-----------------|-----------------|",
+        "",
+        "| Phase | TTP | Generated by | Sigma rules |",
+        "|-------|-----|--------------|-------------|",
     ]
+    notes_by_ttp: dict = {}
 
-    for ttp, ev in sorted(seen_ttps.items(), key=lambda x: x[1].timestamp):
-        kb = _TTP_KNOWLEDGE.get(ttp)
-        if kb is None:
-            continue
+    for g in _det_groups(ctx):
+        _s, sigs, notes = _det.build_rules(g, dctx)
+        tag_ttp = "attack." + g.ttp.lower().replace(".", "_")
+        tags = [f"attack.{g.phase}", tag_ttp] if g.phase else [tag_ttp]
+        for n in notes:
+            if not n.startswith("Sigma") and "GENERIC" not in n and not n.startswith("No rule"):
+                continue
+            out += [f"# {g.ttp} ({g.behavior}): {n}", ""]
+            notes_by_ttp.setdefault(g.ttp, []).append(n)
+        for r in sigs:
+            label = "SPECIFIC" if r.variant == "specific" else "GENERIC"
+            name = None
+            if r.correlation:
+                name = f"mirage_{g.ttp.lower().replace('.', '_')}_{g.behavior}_{r.variant}"
+            title_who = actor if r.variant == "specific" else "MITRE"
+            doc = {
+                "title": f"{title_who} {g.ttp} {r.title} — {label.title()}",
+                "id": _det.sigma_uid(rng),
+            }
+            if name:
+                doc["name"] = name
+            doc.update({
+                "status": "test" if r.variant == "specific" else "experimental",
+                "description": ((f"{label}: {r.title}. Step in {pcap_name}: "
+                                 f"{(g.description or g.ttp)[:160]}") if r.variant == "specific"
+                                else f"{label}: {r.title}. Written by Mirage from {pcap_name}; "
+                                     f"contains no value specific to that run.").replace("\n", " "),
+                "author": "mirage",
+                "date": generated_at[:10],
+                "tags": tags,
+                "logsource": dict(r.logsource),
+                "detection": r.detection,
+                "falsepositives": r.falsepositives,
+                "level": "high" if r.variant == "specific" else r.level,
+            })
+            out += ["---", f"# {label} — {g.phase.upper()}: {g.ttp} ({g.behavior})",
+                    _det.dump_yaml(doc).rstrip()]
+            if r.correlation:
+                c = r.correlation
+                corr = {
+                    "title": f"MITRE {g.ttp} {r.title.replace(' (building block)', '')} — Threshold",
+                    "id": _det.sigma_uid(rng),
+                    "status": "experimental",
+                    "author": "mirage",
+                    "date": generated_at[:10],
+                    "correlation": {"type": "event_count", "rules": [name],
+                                    "group-by": list(c["group_by"]), "timespan": c["timespan"],
+                                    "condition": {"gt": c["gt"]}},
+                    "falsepositives": r.falsepositives,
+                    "level": "medium",
+                }
+                out += ["---", f"# GENERIC THRESHOLD — more than {c['gt']} per "
+                               f"{', '.join(c['group_by'])} in {c['timespan']}",
+                        _det.dump_yaml(corr).rstrip()]
+        guide.append(f"| {g.phase} | {g.ttp} | {g.behavior} | "
+                     f"{len(sigs)} ({sum(1 for r in sigs if r.variant == 'generic')} generic) |")
 
-        ls = kb["sigma_logsource"]
-        logsource_str = "\n".join(f"    {k}: {v}" for k,v in ls.items())
-        sigma_specific = _sigma_selection(_resolve(kb["sigma_specific"]))
-        sigma_generic  = _sigma_selection(_resolve(kb["sigma_generic"]))
-        correlation    = kb.get("sigma_correlation")
-        generic_name   = f"mirage_{ttp.lower().replace('.', '_')}_generic"
-        phase = ev.phase
-        event_id_comment = (
-            f"    # Correlated Windows Event IDs: {', '.join(str(e) for e in kb['event_ids'])}"
-            if kb["event_ids"] else ""
-        )
-
-        uid_specific = _sigma_uid()
-        uid_generic  = _sigma_uid()
-        description  = (ev.description[:120] if ev.description else ttp).replace("\n", " ")
-
-        sigma_lines += [
-            f"---",
-            f"# ── {phase.upper()}: {ttp} ─────────────────────────────────────────────────",
-            f"",
-            f"# SPECIFIC — matches this exact capture",
-            f"title: '{actor} {phase.replace('_',' ').title()} ({ttp}) — Specific'",
-            f"id: {uid_specific}",
-            f"status: test",
-            f"description: |",
-            f"    {description} |",
-            f"    Source PCAP: {pcap_name}",
-            f"author: mirage",
-            f"date: {generated_at[:10]}",
-            f"tags:",
-            f"    - attack.{phase}",
-            f"    - attack.{ttp.lower().replace('.','_')}",
-            f"logsource:",
-            f"{logsource_str}",
-            f"{event_id_comment}" if event_id_comment else "",
-            f"detection:",
-            f"    selection:",
-            f"        {sigma_specific}",
-            f"    condition: selection",
-            f"falsepositives:",
-            f"    - {kb['sigma_fp']}",
-            f"level: high",
-            f"",
-            f"---",
-            f"# GENERIC — production-ready, matches any {ttp}",
-            f"title: 'MITRE {ttp} — {phase.replace('_',' ').title()} Detection'",
-            f"id: {uid_generic}",
-            f"name: {generic_name}" if correlation else "",
-            f"status: experimental",
-            f"description: |",
-            f"    Generic detection for {ttp}. Trigger: {kb['sigma_fp']}",
-            f"author: mirage",
-            f"date: {generated_at[:10]}",
-            f"tags:",
-            f"    - attack.{phase}",
-            f"    - attack.{ttp.lower().replace('.','_')}",
-            f"logsource:",
-            f"{logsource_str}",
-            f"detection:",
-            f"    selection:",
-            f"        {sigma_generic}",
-            f"    condition: selection",
-            f"falsepositives:",
-            f"    - {kb['sigma_fp']}",
-            f"level: medium",
-            f"",
-        ]
-
-        if correlation:
-            sigma_lines += [
-                f"---",
-                f"# GENERIC THRESHOLD — fires when the GENERIC rule above matches more than "
-                f"{correlation['gt']} times per {', '.join(correlation['group_by'])} in {correlation['timespan']}",
-                f"title: 'MITRE {ttp} — {phase.replace('_',' ').title()} Threshold'",
-                f"id: {_sigma_uid()}",
-                f"status: experimental",
-                f"author: mirage",
-                f"date: {generated_at[:10]}",
-                f"correlation:",
-                f"    type: event_count",
-                f"    rules:",
-                f"        - {generic_name}",
-                f"    group-by:",
-                *[f"        - {field}" for field in correlation["group_by"]],
-                f"    timespan: {correlation['timespan']}",
-                f"    condition:",
-                f"        gt: {correlation['gt']}",
-                f"falsepositives:",
-                f"    - {kb['sigma_fp']}",
-                f"level: medium",
-                f"",
-            ]
-
-        guide_lines.append(
-            f"| {phase} | {ttp} | `{ev.wireshark_filter}` | "
-            f"{ls.get('product','')}/{ls.get('category',ls.get('service',''))} |"
-        )
-
-    # Write Sigma YAML
     with open(sigma_path, "w", encoding="utf-8") as f:
-        f.write("\n".join(l for l in sigma_lines))
+        f.write("\n".join(out) + "\n")
 
-    # Guide markdown with analyst notes
-    guide_lines += ["", "## Analyst notes by phase", ""]
-    for ttp, ev in sorted(seen_ttps.items(), key=lambda x: x[1].timestamp):
-        kb = _TTP_KNOWLEDGE.get(ttp)
-        if not kb: continue
-        guide_lines += [
-            f"### {ev.phase.replace('_',' ').title()} — {ttp}",
-            f"",
-            f"**Description**: {ev.description or ttp}",
-            f"",
+    guide += ["", "## Analyst notes by phase", ""]
+    seen = set()
+    for ev in sorted(ctx.events, key=lambda e: e.timestamp):
+        if ev.ttp in seen:
+            continue
+        seen.add(ev.ttp)
+        ids = _TTP_EVENT_IDS.get(ev.ttp, [])
+        guide += [
+            f"### {ev.phase.replace('_',' ').title()} — {ev.ttp}",
+            "",
+            f"**Description**: {ev.description or ev.ttp}",
+            "",
             f"**Wireshark filter**: `{ev.wireshark_filter}`",
-            f"",
-            f"**False positives**: {kb['sigma_fp']}",
-            f"",
-            f"**Correlated Event IDs**: "
-            + (", ".join(f"Event {e}" for e in kb["event_ids"]) if kb["event_ids"] else "Network-only — no Windows events"),
-            f"",
+            "",
+            "**Correlated Event IDs**: "
+            + (", ".join(f"Event {e}" for e in ids) if ids else "Network-only — no Windows events"),
+            "",
         ]
+        for n in notes_by_ttp.get(ev.ttp, []):
+            guide += [f"**Note**: {n}", ""]
 
     with open(guide_path, "w", encoding="utf-8") as f:
-        f.write("\n".join(guide_lines))
+        f.write("\n".join(guide))
 
     print(f"[+] Sigma rules  → {sigma_path}")
     print(f"[+] Rules guide  → {guide_path}")
@@ -5218,13 +5096,11 @@ def generate_sigma_rules(ctx: "AttackContext", output_base: str) -> str:
 
 
 def generate_suricata_rules(ctx: "AttackContext", labeled: list, output_base: str) -> str:
-    """Generate Suricata IDS rules from attack event metadata and packet content.
+    """Generate Suricata rules from what the run generated.
 
-    Writes <output_base>.rules (standard Suricata rule file).
-
-    Each TTP gets two rules:
-      SID in 9000000–9000099 : specific (capture IPs)
-      SID in 9000100–9000199 : generic (TTP-class)
+    Writes <output_base>.rules, one rule per line:
+      SID 9000000+ : SPECIFIC rules (the hosts this capture used)
+      SID 9000100+ : GENERIC rules  (the behavior, for any network)
 
     Returns the path to the .rules file.
     """
@@ -5234,119 +5110,43 @@ def generate_suricata_rules(ctx: "AttackContext", labeled: list, output_base: st
         return ""
 
     rules_path = output_base.replace(".pcapng","").replace(".pcap","") + ".rules"
-
-    attacker_ip = ctx.attacker_ip or "any"
-    pivot_ip    = ctx.pivot_ip    or "any"
-    c2_ip       = ctx.c2_ip       or "any"
-    dc_ip       = ctx.dc_ip       or "any"
-    home_net    = "$HOME_NET"
-    ext_net     = "$EXTERNAL_NET"
-
+    dctx = _det_ctx(ctx)
     generated_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     actor = ctx.threat_actor or "Generic"
     pcap_name = os.path.basename(output_base)
 
-    # Deduplicate events by TTP
-    seen_ttps = {}
-    for ev in ctx.events:
-        if ev.ttp not in seen_ttps or ev.pkt_count > seen_ttps[ev.ttp].pkt_count:
-            seen_ttps[ev.ttp] = ev
-
     lines = [
-        f"# Suricata rules auto-generated by Mirage",
+        "# Suricata rules auto-generated by Mirage",
         f"# Source PCAP : {pcap_name}",
         f"# Threat actor: {actor}",
         f"# Generated   : {generated_at}",
-        f"# Attacker IP : {attacker_ip}  |  Pivot: {pivot_ip}  |  C2: {c2_ip}",
-        f"#",
-        f"# SIDs 9000000-9000099 : SPECIFIC rules (match only this capture)",
-        f"# SIDs 9000100-9000199 : GENERIC rules  (match any instance of the TTP)",
-        f"#",
+        f"# Attacker IP : {ctx.attacker_ip or '-'}  |  Pivot: {ctx.pivot_ip or '-'}  |  C2: {ctx.c2_ip or '-'}",
+        "#",
+        "# SIDs 9000000-9000099 : SPECIFIC rules (match only this capture)",
+        "# SIDs 9000100-9000199 : GENERIC rules  (match any instance of the behavior)",
+        "# Rules use $HOME_NET / $EXTERNAL_NET; set HOME_NET to the capture's internal ranges.",
+        "#",
         f"# Load with: suricata -r capture.pcapng -S {os.path.basename(rules_path)} -l /tmp/logs",
-        f"",
+        "",
     ]
-
-    sid_specific = 9000000
-    sid_generic  = 9000100
-
-    for ttp, ev in sorted(seen_ttps.items(), key=lambda x: x[1].timestamp):
-        kb = _TTP_KNOWLEDGE.get(ttp)
-        if kb is None:
+    sid = {"specific": 9000000, "generic": 9000100}
+    for g in _det_groups(ctx):
+        rules, _sig, notes = _det.build_rules(g, dctx)
+        if not rules and not notes:
             continue
-
-        proto    = kb["suricata_proto"]
-        dst_port = kb["suricata_dst_port"]
-        contents = "\n    ".join(kb["suricata_content"]) if kb["suricata_content"] else ""
-        options  = kb["suricata_options"]
-        phase    = ev.phase
-
-        # Determine src/dst based on phase direction
-        if phase in ("recon", "initial_access"):
-            src_ip  = attacker_ip if attacker_ip != "any" else ext_net
-            src_p   = "any"
-            dst_ip  = home_net
-            dst_p   = dst_port
-        elif phase in ("lateral_movement", "execution", "credential_access"):
-            src_ip  = pivot_ip if pivot_ip != "any" else home_net
-            src_p   = "any"
-            dst_ip  = home_net
-            dst_p   = dst_port
-        elif phase in ("command_and_control",):
-            src_ip  = pivot_ip if pivot_ip != "any" else home_net
-            src_p   = "any"
-            dst_ip  = c2_ip if c2_ip != "any" else ext_net
-            dst_p   = dst_port
-        elif phase == "exfiltration":
-            src_ip  = pivot_ip if pivot_ip != "any" else home_net
-            src_p   = "any"
-            dst_ip  = c2_ip if c2_ip != "any" else ext_net
-            dst_p   = dst_port
-        else:
-            src_ip  = home_net
-            src_p   = "any"
-            dst_ip  = ext_net
-            dst_p   = dst_port
-
-        short_desc = (ev.description or ttp)[:80].replace('"', "'")
-
-        # SPECIFIC rule
-        specific_contents = "\n    ".join(kb["suricata_content"]) if kb["suricata_content"] else ""
-        lines += [
-            f"# SPECIFIC: {ttp} — {phase}",
-            f"# {short_desc}",
-            f"alert {proto} {src_ip} {src_p} -> {dst_ip} {dst_p} (",
-            f'    msg:"{actor} {ttp} {phase.replace("_"," ").title()} [SPECIFIC]";',
-        ]
-        if specific_contents:
-            lines.append(f"    {specific_contents}")
-        lines += [
-            f"    {options}" if options else "",
-            f'    metadata: tactic {phase}, technique {ttp}, actor {actor.replace(" ","_")}, confidence high;',
-            f"    sid:{sid_specific}; rev:1;",
-            f")",
-            f"",
-        ]
-        sid_specific += 1
-
-        # GENERIC rule — any source to any dest
-        lines += [
-            f"# GENERIC: {ttp} — any actor",
-            f"alert {proto} {home_net} any -> any {dst_port} (",
-            f'    msg:"MITRE {ttp} {phase.replace("_"," ").title()} [GENERIC]";',
-        ]
-        if specific_contents:
-            lines.append(f"    {specific_contents}")
-        lines += [
-            f"    {options}" if options else "",
-            f'    metadata: tactic {phase}, technique {ttp}, confidence medium;',
-            f"    sid:{sid_generic}; rev:1;",
-            f")",
-            f"",
-        ]
-        sid_generic += 1
+        lines.append(f"# ── {g.phase.upper()}: {g.ttp} ({g.behavior}) — "
+                     f"{(g.description or g.ttp)[:90]}")
+        for n in notes:
+            if n.startswith("Sigma"):
+                continue
+            lines.append(f"# {n}")
+        for r in sorted(rules, key=lambda x: x.variant != "specific"):
+            lines.append(_det.render_suricata(r, g.ttp, g.phase, actor, sid[r.variant]))
+            sid[r.variant] += 1
+        lines.append("")
 
     with open(rules_path, "w", encoding="utf-8") as f:
-        f.write("\n".join(l for l in lines))
+        f.write("\n".join(lines) + "\n")
 
     print(f"[+] Suricata rules → {rules_path}")
     return rules_path
@@ -5405,19 +5205,34 @@ def export_zeek_logs(labeled: list, ctx: "AttackContext", output_base: str) -> s
     def _get_ttp(lp):
         return getattr(lp, "ttp", "-") or "-"
 
-    for lp in labeled:
-        p = lp.pkt
-        if not p.haslayer("IP"): continue
+    def _endpoints(p):
         src, dst = p["IP"].src, p["IP"].dst
         proto = "tcp" if p.haslayer("TCP") else "udp" if p.haslayer("UDP") else "icmp"
-
         sp = (p["TCP"].sport if p.haslayer("TCP") else
               p["UDP"].sport if p.haslayer("UDP") else 0)
         dp = (p["TCP"].dport if p.haslayer("TCP") else
               p["UDP"].dport if p.haslayer("UDP") else 0)
+        a, b = (src, sp), (dst, dp)
+        return src, dst, sp, dp, proto, ((a, b, proto) if a <= b else (b, a, proto))
 
-        # Canonical flow key: lower IP/port is orig
-        if (src, sp) <= (dst, dp):
+    ordered = sorted((lp for lp in labeled if lp.pkt.haslayer("IP")), key=lambda lp: float(lp.pkt.time))
+
+    # Who originated each conversation, as Zeek decides it: the sender of a bare SYN, else
+    # the sender of an ICMP echo request, else whoever sent first.
+    originator = {}
+    for lp in ordered:
+        p = lp.pkt
+        src, dst, sp, dp, proto, canon = _endpoints(p)
+        strong = ((p.haslayer("TCP") and int(p["TCP"].flags) & 0x12 == 0x02) or
+                  (p.haslayer("ICMP") and int(p["ICMP"].type) == 8))
+        if canon not in originator or (strong and not originator[canon][1]):
+            originator[canon] = ((src, sp), strong)
+
+    for lp in ordered:
+        p = lp.pkt
+        src, dst, sp, dp, proto, canon = _endpoints(p)
+        orig = originator[canon][0]
+        if orig == (src, sp):
             key = (src, sp, dst, dp, proto)
             direction = "orig"
         else:
@@ -5433,7 +5248,7 @@ def export_zeek_logs(labeled: list, ctx: "AttackContext", output_base: str) -> s
                 "resp_h": key[2], "resp_p": key[3],
                 "proto": proto, "service": svc,
                 "ob": 0, "rb": 0, "op": 0, "rp": 0,
-                "syn": False, "fin": False, "rst": False,
+                "syn": False, "synack": False, "fin": False, "rst_o": False, "rst_r": False,
                 "label": "-", "phase": "-", "ttp": "-",
             }
 
@@ -5446,10 +5261,15 @@ def export_zeek_logs(labeled: list, ctx: "AttackContext", output_base: str) -> s
             f["rb"] += payload; f["rp"] += 1
 
         if p.haslayer("TCP"):
-            flags = p["TCP"].flags
-            if flags & 0x02: f["syn"] = True
-            if flags & 0x01: f["fin"] = True
-            if flags & 0x04: f["rst"] = True
+            flags = int(p["TCP"].flags)
+            if flags & 0x12 == 0x02 and direction == "orig":
+                f["syn"] = True
+            if flags & 0x12 == 0x12 and direction == "resp":
+                f["synack"] = True
+            if flags & 0x01:
+                f["fin"] = True
+            if flags & 0x04:
+                f["rst_o" if direction == "orig" else "rst_r"] = True
 
         lbl = _label_of(lp)
         if lbl == "malicious":
@@ -5506,11 +5326,16 @@ def export_zeek_logs(labeled: list, ctx: "AttackContext", output_base: str) -> s
                   "count\tcount\tstring\tstring\tstring"
 
     def _conn_state(f):
-        if f["syn"] and f["fin"]: return "SF"
-        if f["syn"] and f["rst"]: return "RSTO" if f["op"] > f["rp"] else "RSTR"
-        if f["syn"] and not f["fin"] and not f["rst"]: return "S1"
-        if f["rst"]: return "RSTOS0"
-        return "OTH"
+        # Zeek conn_state values (https://docs.zeek.org/en/master/scripts/base/protocols/conn/main.zeek.html)
+        if f["proto"] == "icmp":
+            return "OTH"
+        if f["proto"] == "udp":
+            return "SF" if f["rp"] else "S0"
+        if not f["syn"]:
+            return "OTH"
+        if not f["synack"]:
+            return "REJ" if f["rst_r"] else "RSTOS0" if f["rst_o"] else "SH" if f["fin"] else "S0"
+        return "RSTO" if f["rst_o"] else "RSTR" if f["rst_r"] else "SF" if f["fin"] else "S1"
 
     with open(conn_path, "w", encoding="utf-8") as fh:
         fh.write("#separator \\x09\n")
@@ -5637,20 +5462,10 @@ def export_zeek_logs(labeled: list, ctx: "AttackContext", output_base: str) -> s
                  "string\tstring\tbool\tstring\tstring\tstring\n")
         for (src,dst,sp,dp), lp in sorted(tls_sessions.items(), key=lambda x: float(x[1].pkt.time)):
             # Try to extract SNI from ClientHello
-            sni = "-"
             try:
-                raw = bytes(lp.pkt["Raw"].load)
-                if raw[0] == 0x16 and len(raw) > 50:
-                    # SNI is in TLS extension type 0x0000
-                    idx = raw.find(b"\x00\x00")
-                    if idx > 40:
-                        sni_len = int.from_bytes(raw[idx+3:idx+5], "big")
-                        if 0 < sni_len < 100:
-                            sni_candidate = raw[idx+5:idx+5+sni_len].decode("ascii","ignore")
-                            if "." in sni_candidate:
-                                sni = sni_candidate
+                sni = _det.tls_sni(bytes(lp.pkt["Raw"].load)) or "-"
             except Exception:
-                pass
+                sni = "-"
             resumed = "false"
             version = "TLSv13"
             lbl = _label_of(lp); phase = _get_phase(lp); ttp = _get_ttp(lp)
@@ -5763,10 +5578,14 @@ def generate_windows_events(ctx: "AttackContext", labeled: list,
     seen_ttps = set()
     for ev in ctx.events:
         ttp = ev.ttp
-        gen = _TTP_EVENT_GENERATORS.get(ttp)
-        if gen is None:
-            continue
-        new_evts = gen(ev, ctx, ip_to_host, domain, dc_hostname)
+        # Host events follow what the step generated, not only its ATT&CK label
+        gens = [_BEHAVIOR_EVENT_GENERATORS[b] for b in (getattr(ev, "behaviors", None) or [])
+                if b in _BEHAVIOR_EVENT_GENERATORS]
+        if not getattr(ev, "behaviors", None) and ttp in _TTP_EVENT_GENERATORS:
+            gens = [_TTP_EVENT_GENERATORS[ttp]]
+        new_evts = []
+        for gen in dict.fromkeys(gens):
+            new_evts += gen(ev, ctx, ip_to_host, domain, dc_hostname)
         for e in new_evts:
             if e["Channel"].startswith("Microsoft-Windows-Sysmon"):
                 sysmon_events.append(e)
@@ -5802,6 +5621,11 @@ def generate_windows_events(ctx: "AttackContext", labeled: list,
 
 
 def main():
+    # Subcommand: `mirage validate RUN...` checks a run's rules against its own output.
+    if len(sys.argv) > 1 and sys.argv[1] == "validate":
+        from mirage.validate import main as validate_main
+        sys.exit(validate_main(sys.argv[2:]))
+
     ap = argparse.ArgumentParser(
         description="Mirage — enterprise network traffic simulation",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -5932,6 +5756,8 @@ Examples:
                     src_ip=ev.get("src_ip",""), dst_ip=ev.get("dst_ip",""),
                     proto=ev.get("proto",""), pkt_count=ev.get("pkt_count",0),
                     wireshark_filter=ev.get("wireshark_filter",""), analyst_notes="",
+                    behaviors=list(ev.get("behaviors") or []),
+                    observed=dict(ev.get("observed") or {}),
                 ))
         # Reconstruct minimal topo
         topo = manifest.get("topology",{})
@@ -6240,7 +6066,7 @@ def _events_icmp_sweep(ev: "AttackEvent", ctx: "AttackContext",
             {"ProcessId": str(_pid()),
              "Application": "System",
              "Direction": "%%14593",   # Inbound
-             "SourceAddress": ev.src_ip.split(",")[0].strip(),
+             "SourceAddress": _event_client(ev),
              "SourcePort": "0",
              "DestAddress": tgt_ip,
              "DestPort": "0",
@@ -6250,6 +6076,14 @@ def _events_icmp_sweep(ev: "AttackEvent", ctx: "AttackContext",
              "LayerRTID": "44"},
             label="malicious", phase=ev.phase, ttp=ev.ttp, correlation_id=corr))
     return evts
+
+def _event_client(ev: "AttackEvent") -> str:
+    """The host that opened the step's connections (from what its packets showed)."""
+    flows = (getattr(ev, "observed", None) or {}).get("flows") or []
+    if flows:
+        return flows[0][0]
+    return ev.src_ip.split(",")[0].strip()
+
 
 def _events_rdp_brute(ev: "AttackEvent", ctx: "AttackContext",
                        ip_to_host: dict, domain: str, dc_hostname: str) -> list:
@@ -6262,7 +6096,7 @@ def _events_rdp_brute(ev: "AttackEvent", ctx: "AttackContext",
     tgt_ip   = ctx.targets[0] if ctx.targets else ev.dst_ip.split(",")[0].strip()
     tgt_host = ip_to_host.get(tgt_ip)
     computer = tgt_host.hostname if tgt_host else tgt_ip
-    attacker = ev.src_ip.split(",")[0].strip()
+    attacker = _event_client(ev)
 
     # 6 failed logon attempts
     usernames = ["Administrator", "admin", "administrator", "svc_rdp", ctx.pivot_user, "guest"]
@@ -6325,7 +6159,7 @@ def _events_kerberoast(ev: "AttackEvent", ctx: "AttackContext",
              "ServiceSid": _sid(dom, svc_user),
              "TicketOptions": "0x40800000",
              "TicketEncryptionType": "0x17",
-             "IpAddress": f"::{ctx.pivot_ip}",
+             "IpAddress": f"::ffff:{ctx.pivot_ip}",
              "IpPort": str(random.randint(49152, 65535)),
              "Status": "0x0",
              "TransmittedServices": "-"},
@@ -6447,10 +6281,10 @@ def _events_psexec(ev: "AttackEvent", ctx: "AttackContext",
     dc_host = ip_to_host.get(ctx.dc_ip)
     dc_computer = dc_host.hostname if dc_host else dc_hostname
 
-    # 7045 on target (DC): PSEXECSVC service installed
+    # 7045 on target (DC): PSEXESVC service installed
     evts.append(_win_event(7045, "System", dc_computer, _win_ts(ts),
-        {"ServiceName": "PSEXECSVC",
-         "ImagePath": "%SystemRoot%\\PSEXECSVC.exe",
+        {"ServiceName": "PSEXESVC",
+         "ImagePath": "%SystemRoot%\\PSEXESVC.exe",
          "ServiceType": "user mode service",
          "StartType": "demand start",
          "AccountName": "LocalSystem"},
@@ -6462,24 +6296,24 @@ def _events_psexec(ev: "AttackEvent", ctx: "AttackContext",
          "SubjectUserName": ctx.pivot_user,
          "SubjectDomainName": dom,
          "SubjectLogonId": _luid(),
-         "ServiceName": "PSEXECSVC",
-         "ServiceFileName": "%SystemRoot%\\PSEXECSVC.exe",
+         "ServiceName": "PSEXESVC",
+         "ServiceFileName": "%SystemRoot%\\PSEXESVC.exe",
          "ServiceType": "0x10",
          "ServiceStartType": "3",
          "ServiceAccount": "LocalSystem"},
         label="malicious", phase=ev.phase, ttp=ev.ttp, correlation_id=corr))
 
-    # 4688 (Security): PSEXECSVC.exe process creation
+    # 4688 (Security): PSEXESVC.exe process creation
     evts.append(_win_event(4688, "Security", dc_computer, _win_ts(ts, 0.5),
         {"SubjectUserSid": "S-1-5-18",
          "SubjectUserName": "SYSTEM",
          "SubjectDomainName": dom,
          "SubjectLogonId": "0x3e7",
          "NewProcessId": hex(_pid()),
-         "NewProcessName": "C:\\Windows\\PSEXECSVC.exe",
+         "NewProcessName": "C:\\Windows\\PSEXESVC.exe",
          "TokenElevationType": "%%1936",
          "ProcessId": "0x1f4",
-         "CommandLine": "C:\\Windows\\PSEXECSVC.exe",
+         "CommandLine": "C:\\Windows\\PSEXESVC.exe",
          "TargetUserSid": "S-1-5-18",
          "TargetUserName": "SYSTEM",
          "TargetDomainName": dom,
@@ -6492,8 +6326,8 @@ def _events_psexec(ev: "AttackEvent", ctx: "AttackContext",
         {"RuleName": "technique_id=T1569.002,technique_name=Service Execution",
          "ProcessGuid": _guid(),
          "ProcessId": str(_pid()),
-         "Image": "C:\\Windows\\PSEXECSVC.exe",
-         "CommandLine": "C:\\Windows\\PSEXECSVC.exe",
+         "Image": "C:\\Windows\\PSEXESVC.exe",
+         "CommandLine": "C:\\Windows\\PSEXESVC.exe",
          "CurrentDirectory": "C:\\Windows\\system32\\",
          "User": "NT AUTHORITY\\SYSTEM",
          "LogonGuid": _guid(),
@@ -6503,7 +6337,7 @@ def _events_psexec(ev: "AttackEvent", ctx: "AttackContext",
          "ParentImage": "C:\\Windows\\System32\\services.exe",
          "ParentCommandLine": "C:\\Windows\\system32\\services.exe",
          "IntegrityLevel": "System",
-         "Hashes": _hash_set("PSEXECSVC.exe"),
+         "Hashes": _hash_set("PSEXESVC.exe"),
          "ParentUser": "NT AUTHORITY\\SYSTEM"},
         label="malicious", phase=ev.phase, ttp=ev.ttp, correlation_id=corr))
     return evts
@@ -6797,6 +6631,27 @@ _TTP_EVENT_GENERATORS = {
     "T1210":     _events_icmp_sweep,    # EternalBlue — network events only, reuse sweep
     "T1563.002": _events_rdp_brute,      # RDP hijacking — similar logon pattern
     "T1557.001": _events_icmp_sweep,     # LLMNR poisoning — network only
+}
+
+# Behavior (which generator made the step) → event generator. Steps that leave no host
+# evidence (LDAP reads, a phishing lookup, a single TLS session) get no events.
+_BEHAVIOR_EVENT_GENERATORS = {
+    "icmp_sweep":  _events_icmp_sweep,
+    "nmap_syn":    _events_icmp_sweep,
+    "eternalblue": _events_icmp_sweep,
+    "rdp_brute":   _events_rdp_brute,
+    "kerberoast":  _events_kerberoast,
+    "lsass_pipe":  _events_mimikatz,
+    "pth":         _events_pth,
+    "psexec":      _events_psexec,
+    "http_c2":     _events_http_c2,
+    "https_c2":    _events_http_c2,
+    "dns_tunnel":  _events_dns_tunnel,
+    "slow_dns_c2": _events_dns_tunnel,
+    "exfil_https": _events_exfil,
+    "dcsync":      _events_dcsync,
+    "wmi_exec":    _events_wmi_exec,
+    "mfa_fatigue": _events_mfa_fatigue,
 }
 
 
