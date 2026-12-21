@@ -1,4 +1,30 @@
-## [Unreleased]
+## [1.3.0] — Unreleased (set the date when tagging)
+
+The first release on PyPI, as `mirage-pcap`. On the generic chain and all five built-in
+actors, every rule Mirage writes now loads and fires on its own run, and `mirage validate`
+checks that for any run.
+
+### Packaging and getting started
+- Published on PyPI as `mirage-pcap` (the name `mirage` belongs to an unrelated JWST
+  simulator). The command and the import name stay `mirage`.
+- `pyproject.toml`: project links point to github.com/4161726f6e/mirage (they said
+  YOUR_ORG), and the description says what a run contains.
+- The wheel contains only the `mirage` package. Before, it also put a top-level
+  `playbooks/` folder into site-packages and copied the playbooks under the install
+  prefix; neither copy was read by Mirage. The sdist still ships `playbooks/`, `docs/`,
+  `examples/` and `tests/`.
+- `Dockerfile`: an image with Mirage, pySigma, Zeek 9, Suricata and TShark, running as
+  an unprivileged user, so one `docker run` can generate a run, validate it and read it
+  with real Zeek. CI builds it and runs those commands on every commit.
+- CI also builds the sdist and wheel, runs `twine check`, and installs the wheel in a
+  clean environment.
+- README leads with a 60-second demo, a table of what fires per actor, badges, and
+  PyPI and Docker install steps. The raw-socket (`setcap`) step is gone: Mirage only
+  writes files and runs as an ordinary user.
+- New pages: `docs/load-into-splunk.md` and `docs/load-into-elastic-security-onion.md`,
+  with `examples/to_ndjson.py` (turns a run's Zeek logs and Windows events into NDJSON
+  with Sigma-ready field names) and `examples/elastic_index_template.json`.
+- `examples/demo.sh` runs the README demo.
 
 ### Added
 - `mirage validate RUN...`: checks that every generated Suricata and Sigma rule loads in its
@@ -66,7 +92,7 @@
 - Raw-IP and DNS-tunnel regexes now emit `\d` / `\.` instead of a doubled backslash,
   which matched a literal backslash instead of a digit or dot.
 - README and quickstart no longer say `pip install mirage`, which installs an
-  unrelated PyPI package; they install from the GitHub repository instead.
+  unrelated PyPI package.
 
 ## [1.2.2] — 2026-06-11
 

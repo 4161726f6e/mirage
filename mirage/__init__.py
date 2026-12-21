@@ -21,7 +21,7 @@ Data classes
     ThreatActorProfile — threat actor playbook (supports YAML loading)
 """
 
-__version__ = "1.2.2"
+__version__ = "1.3.0"
 __author__  = "Mirage contributors"
 __license__ = "MIT"
 

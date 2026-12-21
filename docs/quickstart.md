@@ -3,16 +3,23 @@
 ## Installation
 
 ```bash
+pip install mirage-pcap
+```
+
+The package is `mirage-pcap`; the command is `mirage`. (`pip install mirage` gets an
+unrelated JWST simulator.) To run from a clone instead:
+
+```bash
 git clone https://github.com/4161726f6e/mirage.git
 cd mirage
 pip install -r requirements.txt
 ```
 
-Or install as a package straight from GitHub (Mirage is not on PyPI, and
-`pip install mirage` gets an unrelated JWST simulator):
+Or use the Docker image, which also has Zeek, Suricata and TShark:
 
 ```bash
-pip install "git+https://github.com/4161726f6e/mirage.git"
+docker build -t mirage-pcap https://github.com/4161726f6e/mirage.git
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" mirage-pcap mirage --help
 ```
 
 ## Your first exercise in 5 minutes
@@ -20,7 +27,7 @@ pip install "git+https://github.com/4161726f6e/mirage.git"
 ### 1. Basic 100-user enterprise capture
 
 ```bash
-python mirage/generator.py \
+mirage \
     --mode both \
     --users 100 \
     --duration 3600 \
@@ -66,7 +73,7 @@ You should see alerts for each attack phase.
 ### 4. Threat actor exercise
 
 ```bash
-python mirage/generator.py \
+mirage \
     --mode both \
     --users 100 \
     --threat-actor APT29 \
@@ -79,7 +86,7 @@ The attack chain now uses APT29's documented TTPs: passive LDAP recon (no scan),
 ### 5. Add to an existing capture (blend mode)
 
 ```bash
-python mirage/generator.py \
+mirage \
     --blend-pcap monday_traffic.pcap \
     --blend-attack \
     --threat-actor Lazarus \
@@ -99,7 +106,7 @@ Generate, strip the labels, hand to analysts:
 
 ```bash
 # Generate labeled capture
-python mirage/generator.py --mode both --users 200 \
+mirage --mode both --users 200 \
     --threat-actor FIN7 --seed 42 --output fin7_labeled.pcapng
 
 # Strip labels for analyst exercise (tshark removes EPB comments)
@@ -113,7 +120,7 @@ tshark -r fin7_labeled.pcapng -w fin7_exercise.pcap
 
 ```bash
 # Generate capture with known ground truth
-python mirage/generator.py --mode malicious --seed 100 \
+mirage --mode malicious --seed 100 \
     --output rule_dev.pcapng
 
 # Load Zeek logs into Splunk/Elastic
@@ -126,7 +133,7 @@ python mirage/generator.py --mode malicious --seed 100 \
 All simulation parameters plus `--seed` produce byte-identical output:
 
 ```bash
-python mirage/generator.py --mode both --users 50 \
+mirage --mode both --users 50 \
     --subnets 4 --duration 1800 --seed 42 --output exercise.pcapng
 
 # Running the same command again → identical exercise.pcapng

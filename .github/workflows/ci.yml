@@ -65,3 +65,51 @@ jobs:
         with:
           name: validate-report
           path: validate-report.json
+
+  package:
+    # Builds the sdist and wheel that go to PyPI and checks the wheel installs and runs.
+    name: Package builds and installs
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build sdist and wheel
+        run: |
+          pip install build twine
+          python -m build
+          twine check --strict dist/*
+      - name: Install the wheel in a clean environment and run it
+        run: |
+          python -m venv /tmp/wheel-env
+          /tmp/wheel-env/bin/pip install dist/*.whl
+          cd /tmp
+          /tmp/wheel-env/bin/mirage --list-actors
+          /tmp/wheel-env/bin/python -c "import mirage; print(mirage.__version__)"
+      - name: Upload dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  docker:
+    # Builds the image (Zeek, Suricata, TShark) and runs the commands the README shows.
+    name: Docker image builds and runs
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image
+        run: docker build -t mirage-pcap .
+      - name: Generate, validate and read a run inside the image
+        run: |
+          mkdir -p "$RUNNER_TEMP/work"
+          cd "$RUNNER_TEMP/work"
+          run() { docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:/work" mirage-pcap "$@"; }
+          run mirage --mode both --users 40 --duration 1800 --seed 42 --no-report \
+                     --threat-actor APT29 --output-dir runs --output apt29.pcapng
+          run mirage validate runs/ --require suricata,sigma
+          run zeek -C -r runs/apt29.pcapng
+          test -s conn.log
+          run python3 /opt/mirage/examples/to_ndjson.py runs/apt29.pcapng --out-dir ndjson/
+          test -s ndjson/apt29_windows.ndjson

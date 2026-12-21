@@ -1,22 +1,119 @@
 # Mirage
 
-Enterprise network traffic simulation for blue team training, detection engineering, and tabletop exercises.
+[![CI](https://github.com/4161726f6e/mirage/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/4161726f6e/mirage/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/mirage-pcap.svg)](https://pypi.org/project/mirage-pcap/)
+[![Python](https://img.shields.io/pypi/pyversions/mirage-pcap.svg)](https://pypi.org/project/mirage-pcap/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/4161726f6e/mirage/blob/main/LICENSE)
 
-Mirage generates realistic synthetic PCAP captures alongside a complete set of detection artifacts — Sigma rules, Suricata rules, Zeek logs, and correlated Windows event logs — from a single command. Every packet is labeled with MITRE ATT&CK metadata, every attack event has a corresponding endpoint log entry, and every rule file references the real IPs and TTPs from the capture it came from.
+Labelled enterprise network captures, with the logs and detection rules that go with them,
+for blue team training, detection engineering and tabletop exercises.
 
+One command writes a PCAPNG of a simulated company network with an attack in it, the matching
+Zeek logs and Windows/Sysmon events, and Suricata and Sigma rules for each attack step. Every
+malicious packet and log record carries its MITRE ATT&CK label, and `mirage validate` proves
+that each rule loads in its engine and fires on the run it came from. CI checks that on every
+commit.
+
+## Try it in 60 seconds
+
+```bash
+pip install "mirage-pcap[validate]"      # Python 3.8+; add Suricata for the Suricata half
+mirage --mode both --users 40 --duration 1800 --seed 42 --threat-actor APT29 \
+       --output-dir runs --output apt29.pcapng
 ```
-python3 -m mirage --mode both --users 100 --threat-actor APT29 --output exercise.pcapng
+
+Or with nothing installed but Docker (the image has Zeek, Suricata and TShark):
+
+```bash
+git clone https://github.com/4161726f6e/mirage.git && docker build -t mirage-pcap mirage/
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" mirage-pcap \
+       mirage --mode both --users 40 --duration 1800 --seed 42 --threat-actor APT29 \
+              --output-dir runs --output apt29.pcapng
 ```
 
-One command produces:
+That takes about 10 seconds and writes 13 files to `runs/`: 11,956 packets, Zeek logs,
+219 Windows and Sysmon events, 15 Suricata rules, 13 Sigma rules and a PDF report.
+Every malicious frame is labelled in its PCAPNG comment:
+
+```console
+$ tshark -r runs/apt29.pcapng -Y frame.comment -T fields -e frame.number -e frame.comment
+41      label=malicious|phase=command_and_control|ttp=T1071.001
+237     label=malicious|phase=recon|ttp=T1069.002
+711     label=malicious|phase=initial_access|ttp=T1566.002
+2514    label=malicious|phase=credential_access|ttp=T1003.006
+3854    label=malicious|phase=lateral_movement|ttp=T1550.002
+...
+```
+
+Run Suricata with the generated rules on the generated capture, and every rule fires:
+
+```console
+$ suricata -r runs/apt29.pcapng -S runs/apt29.rules -k none -l /tmp/suricata \
+           --set "vars.address-groups.HOME_NET=[10.0.0.0/8]"
+$ sed -E 's/^.*\[\*\*\] \[[0-9:]+\] (.*) \[\*\*\].*$/\1/' /tmp/suricata/fast.log | sort | uniq -c | sort -rn | head -5
+      5 APT29 T1071.001 Command And Control [SPECIFIC] TLS session from this run's pivot to its C2 address
+      2 MITRE T1041 Exfiltration [GENERIC] One-way HTTPS upload: over 10 kB sent, under 1 kB received
+      2 APT29 T1041 Exfiltration [SPECIFIC] One-way upload from this run's pivot to its C2
+      1 MITRE T1569.002 Execution [GENERIC] Remote service control (SVCCTL bind over SMB): PsExec, sc.exe, remote installers
+      1 MITRE T1566.002 Initial Access [GENERIC] TLS to a 'sharepoint-' lookalike server name
+```
+
+Then let Mirage check every Suricata and Sigma rule against its own labels:
+
+```console
+$ mirage validate runs/
+Mirage validate: apt29
+  suricata : 15/15 rules load, 15/15 fire on their own technique  (This is Suricata version 7.0.3 RELEASE)
+  sigma    : 13/13 rules load, 13/13 fire on their own technique  (pySigma 2.5.0)
+
+  By technique (in run = executed by this run's attack chain):
+    technique   in run       suricata          sigma
+    T1069.002   yes          2/2 pass        no rule
+    T1566.002   yes          4/4 pass       4/4 pass
+    T1071.001   yes          1/1 pass       1/1 pass
+    T1003.006   yes          2/2 pass       2/2 pass
+    T1550.002   yes          2/2 pass       2/2 pass
+    T1569.002   yes          2/2 pass       2/2 pass
+    T1041       yes          2/2 pass       2/2 pass
+    Techniques caught by at least one rule: 7 of 7
+...
+Result: PASS — 28 rules checked
+```
+
+[`examples/demo.sh`](https://github.com/4161726f6e/mirage/blob/main/examples/demo.sh) runs these
+steps. Prefer to look before installing anything? The
+[GitHub release](https://github.com/4161726f6e/mirage/releases) has this APT29 run attached.
+
+## What fires
+
+`mirage validate` on the generic chain and each built-in actor (seed 42, 40 users, 30 minutes,
+Suricata 7.0.3, pySigma 2.5.0). CI runs the same check on every commit.
+
+| Run | Suricata rules load and fire | Sigma rules fire | ATT&CK techniques caught | Rules that also matched benign traffic |
+|-----|------------------------------|------------------|--------------------------|----------------------------------------|
+| Generic 9-phase chain | 22 of 22 | 25 of 25 | 11 of 11 | 2 |
+| APT29 | 15 of 15 | 13 of 13 | 7 of 7 | 0 |
+| FIN7 | 19 of 19 | 22 of 22 | 9 of 9 | 2 |
+| LAPSUS$ | 13 of 13 | 13 of 13 | 7 of 7 | 1 |
+| Lazarus | 17 of 17 | 18 of 18 | 9 of 10 | 2 |
+| Volt Typhoon | 10 of 10 | 8 of 8 | 4 of 5 | 0 |
+
+The two techniques without a rule are a trojanized update (Lazarus, T1195.002) and a
+web exploit (Volt Typhoon, T1190): their packets carry nothing a network rule could tell
+from normal traffic, and the rule file says so. The benign matches are the GENERIC one-way
+upload rule catching a cloud sync upload, and the Sigma ICMP building block, which
+matches all ICMP by design (the threshold rule built on it, which is the alert, has no
+benign matches).
+
+## What's in a run
 
 | File | Description |
 |------|-------------|
 | `exercise.pcapng` | PCAPNG with EPB frame comments encoding MITRE labels |
 | `exercise.json` | Manifest: topology, packet counts, full attack event log |
-| `exercise_report.pdf` | 15-page analytical report |
+| `exercise_report.pdf` | Analytical report |
 | `exercise.sigma.yml` | Sigma rules — SPECIFIC + GENERIC per attack step, built from what the run generated |
-| `exercise.rules` | Suricata IDS rules (SIDs 9000000+) |
+| `exercise.rules` | Suricata IDS rules (SIDs 9000000+), one per line |
 | `exercise_rules.md` | Analyst guide with false-positive notes |
 | `exercise_conn.log` | Zeek conn.log (with `label`/`mitre_phase`/`mitre_ttp` columns) |
 | `exercise_dns.log` | Zeek dns.log |
@@ -26,51 +123,58 @@ One command produces:
 | `exercise_events.json` | Windows Security + System events (NDJSON) |
 | `exercise_sysmon.json` | Sysmon Operational events (NDJSON) |
 
+To load a run into a SIEM, see
+[Load into Splunk](https://github.com/4161726f6e/mirage/blob/main/docs/load-into-splunk.md) and
+[Load into Security Onion or Elastic](https://github.com/4161726f6e/mirage/blob/main/docs/load-into-elastic-security-onion.md).
+
 ## Installation
 
-**Option A — pip install from GitHub (recommended)**
+**From PyPI**
+
+```bash
+pip install mirage-pcap                 # the generator
+pip install "mirage-pcap[validate]"     # plus pySigma for `mirage validate`
+```
+
+The package is `mirage-pcap`; the command and the Python module are `mirage`.
+`pip install mirage` installs an unrelated project (a JWST telescope data simulator) that
+uses the same import name, so don't install both in one environment.
+Suricata for `mirage validate` comes from your system: `apt install suricata`,
+`brew install suricata`, or the Docker image.
+
+**With Docker**
+
+```bash
+docker build -t mirage-pcap https://github.com/4161726f6e/mirage.git
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" mirage-pcap mirage --help
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" mirage-pcap zeek -C -r runs/apt29.pcapng
+```
+
+The image holds Mirage, pySigma, Zeek 9, Suricata and TShark, and runs as an unprivileged
+user. Files go to the folder you mount at `/work`. Mirage needs no network access, so
+`--network none` works.
+
+**From GitHub or a clone**
 
 ```bash
 pip install "git+https://github.com/4161726f6e/mirage.git"
-mirage --mode both --users 100 --output exercise.pcapng
+# or
+git clone https://github.com/4161726f6e/mirage.git && pip install ./mirage
 ```
 
-Or from a local clone: `git clone https://github.com/4161726f6e/mirage.git && pip install ./mirage`
+**From source, no install**
 
-> **Note:** Mirage is not published on PyPI. `pip install mirage` installs an
-> unrelated package (a JWST telescope data simulator) that happens to use the
-> same name, so always install from the GitHub URL or a local checkout.
-
-**Option B — run from source, no install required**
-
-Unzip the release archive, then from inside the `mirage/` directory:
-
-```bash
-# Recommended — works from any working directory via absolute path:
-python3 /path/to/mirage/run.py --mode both --users 100 --output exercise.pcapng
-
-# Also works when your shell is already in the mirage/ root:
-python3 run.py --mode both --users 100 --output exercise.pcapng
-python3 -m mirage --mode both --users 100 --output exercise.pcapng
-```
-
-> **Note:** `python3 -m mirage` requires your working directory to be the
-> `mirage/` root (the folder containing `run.py` and the inner `mirage/`
-> package). If you get `No module named mirage`, use `python3 run.py` instead
-> or `cd` into the correct directory first.
-
-**Requirements**: Python ≥ 3.8, scapy ≥ 2.5.0, reportlab ≥ 4.0.0, PyYAML ≥ 6.0
+From inside a clone or an unzipped release archive:
 
 ```bash
 pip install scapy reportlab PyYAML
+python3 run.py --mode both --users 100 --output exercise.pcapng    # works from any directory via its full path
+python3 -m mirage --mode both --users 100 --output exercise.pcapng # from the repository root only
 ```
 
-On Linux, Scapy needs raw socket access for packet generation:
-
-```bash
-sudo setcap cap_net_raw+eip $(which python3)
-# or run with sudo
-```
+**Requirements**: Python 3.8 or later, scapy ≥ 2.5.0, reportlab ≥ 4.0.0, PyYAML ≥ 6.0.
+Mirage builds packets in memory and only writes files, so it needs no root, no raw-socket
+capability and no network access.
 
 ## Quick start
 
@@ -164,7 +268,7 @@ chain:
 mirage --threat-actor BlackCat --playbooks-dir ./my_playbooks/ --output blackcat.pcapng
 ```
 
-See `docs/playbook_authoring.md` for the full YAML schema and generator reference.
+See [docs/playbook_authoring.md](https://github.com/4161726f6e/mirage/blob/main/docs/playbook_authoring.md) for the full YAML schema and generator reference.
 
 ## Detection engineering outputs
 
@@ -245,7 +349,7 @@ cat /tmp/suricata_logs/fast.log
 One rule per line. GENERIC rules match the behavior (an RC4-HMAC Kerberos service ticket,
 a DCE/RPC bind to the DRSUAPI or SVCCTL interface, an SMBv1 negotiate, a 30+ character
 base32 DNS label, a one-way HTTPS upload); SPECIFIC rules add this run's addresses or names.
-See [docs/detection_outputs.md](docs/detection_outputs.md) for the rules each generator gets.
+See [docs/detection_outputs.md](https://github.com/4161726f6e/mirage/blob/main/docs/detection_outputs.md) for the rules each generator gets.
 
 ### Checking the rules: `mirage validate`
 
@@ -253,7 +357,7 @@ See [docs/detection_outputs.md](docs/detection_outputs.md) for the rules each ge
 that run's own capture and logs, per rule and per ATT&CK technique:
 
 ```bash
-pip install -e ".[validate]"        # pySigma; install Suricata separately (apt install suricata)
+pip install "mirage-pcap[validate]"  # pySigma; install Suricata separately (apt install suricata)
 mirage validate exercise.pcapng      # or a directory of runs, or any file of the run
 ```
 
@@ -268,7 +372,7 @@ technique. Matches on benign traffic are listed as false positives
 (`--fail-on-false-positives` makes them fail). An engine that isn't installed is reported
 as SKIPPED, never as passed; `--require suricata,sigma` makes it a failure. Exit codes:
 0 pass, 1 a rule failed, 2 usage error, 3 required engine missing or nothing checked.
-`--json FILE` writes the full result. CI runs it on an APT29 run and a generic run.
+`--json FILE` writes the full result. CI runs it on the generic chain and every built-in actor.
 
 ### Zeek logs
 
@@ -430,8 +534,8 @@ python3 run.py validate runs/
 
 ### Adding a new threat actor
 
-Drop a YAML file in `playbooks/`. See `docs/playbook_authoring.md` for the full schema.
+Drop a YAML file in `playbooks/`. See [docs/playbook_authoring.md](https://github.com/4161726f6e/mirage/blob/main/docs/playbook_authoring.md) for the full schema.
 
 ## License
 
-MIT — see `LICENSE`.
+MIT — see [LICENSE](https://github.com/4161726f6e/mirage/blob/main/LICENSE).

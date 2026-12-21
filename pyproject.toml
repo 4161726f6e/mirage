@@ -3,9 +3,9 @@ requires      = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name        = "mirage"
-version     = "1.2.2"
-description = "Enterprise PCAP generator: blue team training, detection engineering, tabletop exercises"
+name        = "mirage-pcap"
+version     = "1.3.0"
+description = "Labelled enterprise PCAPs, Zeek and Windows logs, and Suricata and Sigma rules that are checked to fire, for blue team training and detection engineering"
 readme      = "README.md"
 license     = { text = "MIT" }
 requires-python = ">=3.8"
@@ -60,19 +60,33 @@ dev = [
 mirage = "mirage.cli:main"
 
 [project.urls]
-Homepage      = "https://github.com/YOUR_ORG/mirage"
-Documentation = "https://github.com/YOUR_ORG/mirage/blob/main/README.md"
-"Bug Tracker" = "https://github.com/YOUR_ORG/mirage/issues"
-Changelog     = "https://github.com/YOUR_ORG/mirage/blob/main/CHANGELOG.md"
+Homepage      = "https://github.com/4161726f6e/mirage"
+Documentation = "https://github.com/4161726f6e/mirage/blob/main/README.md"
+Source        = "https://github.com/4161726f6e/mirage"
+"Bug Tracker" = "https://github.com/4161726f6e/mirage/issues"
+Changelog     = "https://github.com/4161726f6e/mirage/blob/main/CHANGELOG.md"
 
+# The wheel holds only the `mirage` package. The sample playbooks/, docs/ and examples/
+# ship in the sdist and the Docker image (/opt/mirage/playbooks). The built-in actors
+# are defined in mirage/generator.py, so a wheel install needs no playbook files.
+# (Before 1.3.0 the wheel also put a top-level `playbooks/` folder into site-packages.)
 [tool.hatch.build.targets.wheel]
 packages = ["mirage"]
 
-[tool.hatch.build.targets.wheel.shared-data]
-"playbooks" = "mirage/playbooks"
-
-[tool.hatch.build.force-include]
-"playbooks" = "playbooks"
+[tool.hatch.build.targets.sdist]
+include = [
+    "mirage/",
+    "playbooks/",
+    "docs/",
+    "examples/",
+    "tests/",
+    "run.py",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "requirements.txt",
+    "requirements-dev.txt",
+]
 
 [tool.ruff]
 line-length    = 120
