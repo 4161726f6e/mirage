@@ -1,4 +1,4 @@
-## [1.3.0] — Unreleased (set the date when tagging)
+## [1.3.0] — 2026-12-21
 
 The first release on PyPI, as `mirage-pcap`. On the generic chain and all five built-in
 actors, every rule Mirage writes now loads and fires on its own run, and `mirage validate`
