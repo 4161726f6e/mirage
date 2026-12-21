@@ -526,6 +526,13 @@ python3 run.py --mode both --seed 42 --no-report --output-dir runs --output apt2
 python3 run.py validate runs/
 ```
 
+### Releasing
+
+`.github/workflows/publish.yml` uploads `mirage-pcap` to PyPI through PyPI's trusted
+publishing, so no API token is stored. It runs when a GitHub release is published, or by
+hand from the Actions tab. Bump `version` in `pyproject.toml` and `mirage/__init__.py`
+first, because PyPI refuses a version it already has.
+
 ### Adding a new generator
 
 1. Add `def gen_<name>(pkts, attacker, ...) -> List[object]:` to `generator.py`
