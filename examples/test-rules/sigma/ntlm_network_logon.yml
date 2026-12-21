@@ -1,0 +1,17 @@
+title: NTLM network logon to a workstation
+id: 5f0f1a0e-9c1b-4d8e-9e57-0a7f5d1e0004
+status: experimental
+description: Network logon with NTLM. Pass-the-hash shows up this way, and so does a lot of normal traffic.
+tags:
+  - attack.lateral_movement
+  - attack.t1550.002
+logsource:
+  product: windows
+  service: security
+detection:
+  selection:
+    EventID: 4624
+    LogonType: 3
+    AuthenticationPackageName: NTLM
+  condition: selection
+level: low

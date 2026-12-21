@@ -69,6 +69,9 @@ class RuleResult:
     hits_benign: int = 0         # false positives
     note: str = ""               # why it could not fire, missing fields, ...
     status: str = FAIL
+    # matches on malicious data, per ATT&CK technique of the data ("?" = labeled without one).
+    # `mirage test` builds its technique-by-rule matrix from this.
+    hits_by_ttp: Dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return dict(self.__dict__)
@@ -323,7 +326,8 @@ def parse_suricata_file(path: str) -> List[_SuriRule]:
                 i += 1
                 text += " " + lines[i].strip()
             sid = re.search(r"\bsid\s*:\s*(\d+)", text)
-            tech = re.search(r"\btechnique\s+(T\d{4}(?:\.\d{3})?)", text)
+            tech = (re.search(r"\btechnique\s+(T\d{4}(?:\.\d{3})?)", text)
+                    or re.search(r"\bmitre_technique_id\s+(T\d{4}(?:\.\d{3})?)", text))
             msg = re.search(r'msg\s*:\s*"([^"]*)"', text)
             m = (msg.group(1) if msg else "").upper()
             variant = "specific" if "SPECIFIC" in m else "generic" if "GENERIC" in m else ""
@@ -548,6 +552,20 @@ def _to_float(v) -> Optional[float]:
         return None
 
 
+# Sigma's generic Windows log categories and the Sysmon event ids that carry them.
+SYSMON_CATEGORIES: Dict[str, Tuple[int, ...]] = {
+    "process_creation": (1,), "file_change": (2,), "network_connection": (3,),
+    "sysmon_status": (4, 16), "process_termination": (5,), "driver_load": (6,),
+    "image_load": (7,), "create_remote_thread": (8,), "raw_access_thread": (9,),
+    "process_access": (10,), "file_event": (11,), "registry_add": (12,),
+    "registry_delete": (12,), "registry_set": (13,), "registry_rename": (14,),
+    "registry_event": (12, 13, 14), "create_stream_hash": (15,), "pipe_created": (17, 18),
+    "wmi_event": (19, 20, 21), "dns_query": (22,), "file_delete": (23, 26),
+    "clipboard_capture": (24,), "process_tampering": (25,), "file_block_executable": (27,),
+    "file_block_shredding": (28,), "file_executable_detected": (29,),
+}
+
+
 class _Datasets:
     """The run's logs, loaded once, keyed by Sigma logsource."""
 
@@ -569,6 +587,13 @@ class _Datasets:
             if not self.run.sysmon_events:
                 return None, "run has no _sysmon.json"
             return self._get("sysmon", lambda: _load_ndjson(self.run.sysmon_events)), ""
+        if product == "windows" and not service and category in SYSMON_CATEGORIES:
+            # Generic Windows categories (as in the SigmaHQ rule set) are Sysmon events here.
+            if not self.run.sysmon_events:
+                return None, "run has no _sysmon.json"
+            ids = SYSMON_CATEGORIES[category]
+            recs = self._get("sysmon", lambda: _load_ndjson(self.run.sysmon_events))
+            return [r for r in recs if _to_float(r.get("EventID")) in ids], ""
         if product == "zeek":
             name = category or service
             path = self.run.zeek.get(name)
@@ -600,6 +625,8 @@ def _sigma_string_regex(s) -> "re.Pattern":
 
 def _match_value(value, rec_val) -> bool:
     from sigma import types as st
+    if isinstance(value, st.SigmaExpansion):      # e.g. the windash modifier: any variant
+        return any(_match_value(v, rec_val) for v in value.values)
     if isinstance(value, st.SigmaNull):
         return rec_val is None
     if rec_val is None:
@@ -766,12 +793,16 @@ def check_sigma(run: RunFiles) -> EngineResult:
                                        corr.condition)
         for win in windows:
             labs = [(e["_label"], e["_ttp"]) for e in win]
+            mal = [t or "?" for lb, t in labs if lb == "malicious"]
             if any(lb == "malicious" and t == tech for lb, t in labs):
                 rr.hits_own += 1
-            elif any(lb == "malicious" for lb, _ in labs):
+            elif mal:
                 rr.hits_other_malicious += 1
             else:
                 rr.hits_benign += 1
+            if mal:   # a window counts once, for the technique most of its malicious events carry
+                top = max(sorted(set(mal)), key=mal.count)
+                rr.hits_by_ttp[top] = rr.hits_by_ttp.get(top, 0) + 1
         rr.fired = bool(windows)
         _finish(rr)
 
@@ -819,6 +850,7 @@ def _event_count_windows(events: List[dict], group_by: List[str], seconds: int, 
 
 def _count_hit(rr: RuleResult, label: str, ttp: str) -> None:
     if label == "malicious":
+        rr.hits_by_ttp[ttp or "?"] = rr.hits_by_ttp.get(ttp or "?", 0) + 1
         if rr.technique and ttp == rr.technique:
             rr.hits_own += 1
         else:

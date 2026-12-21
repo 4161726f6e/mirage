@@ -1,0 +1,24 @@
+title: LSASS opened with memory read rights
+id: 5f0f1a0e-9c1b-4d8e-9e57-0a7f5d1e0002
+status: experimental
+description: A process other than a known system process opened lsass.exe with rights used to read its memory.
+tags:
+  - attack.credential_access
+  - attack.t1003.001
+logsource:
+  product: windows
+  category: process_access
+detection:
+  selection:
+    TargetImage|endswith: '\lsass.exe'
+    GrantedAccess:
+      - '0x1010'
+      - '0x1410'
+      - '0x1418'
+      - '0x143a'
+  filter_system:
+    SourceImage|startswith:
+      - 'C:\Windows\System32\'
+      - 'C:\Program Files\'
+  condition: selection and not filter_system
+level: high

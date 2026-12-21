@@ -113,3 +113,41 @@ jobs:
           test -s conn.log
           run python3 /opt/mirage/examples/to_ndjson.py runs/apt29.pcapng --out-dir ndjson/
           test -s ndjson/apt29_windows.ndjson
+
+  test-action:
+    # Runs this repository's own GitHub Action (mirage test) on the example team rules,
+    # against APT29 and FIN7, with the example expectations file.
+    name: mirage test action on example rules
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: mirage test (this repository's action)
+        id: mirage
+        uses: ./
+        with:
+          rules: |
+            examples/test-rules/suricata
+            examples/test-rules/sigma
+          actors: APT29,FIN7
+          expect: examples/test-rules/expect.yml
+      - name: Check the reports
+        env:
+          EXIT_CODE: ${{ steps.mirage.outputs.exit-code }}
+        run: |
+          test "$EXIT_CODE" = "0"
+          python3 - <<'PY'
+          import json, xml.dom.minidom
+          xml.dom.minidom.parse("mirage-test.xml")
+          sarif = json.load(open("mirage-test.sarif"))
+          assert sarif["version"] == "2.1.0" and sarif["runs"][0]["results"]
+          res = json.load(open("mirage-test.json"))
+          caught = {t for t, c in res["coverage"].items() if c["status"] == "caught"}
+          assert {"T1003.006", "T1569.002", "T1558.003", "T1003.001"} <= caught, caught
+          print("reports ok; caught:", sorted(caught))
+          PY
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mirage-test-reports
+          path: mirage-test.*

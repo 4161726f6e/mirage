@@ -5625,6 +5625,10 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1] == "validate":
         from mirage.validate import main as validate_main
         sys.exit(validate_main(sys.argv[2:]))
+    # Subcommand: `mirage test --rules ...` runs your own rules against labelled runs.
+    if len(sys.argv) > 1 and sys.argv[1] == "test":
+        from mirage.ruletest import main as test_main
+        sys.exit(test_main(sys.argv[2:]))
 
     ap = argparse.ArgumentParser(
         description="Mirage — enterprise network traffic simulation",

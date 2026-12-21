@@ -374,6 +374,23 @@ as SKIPPED, never as passed; `--require suricata,sigma` makes it a failure. Exit
 0 pass, 1 a rule failed, 2 usage error, 3 required engine missing or nothing checked.
 `--json FILE` writes the full result. CI runs it on the generic chain and every built-in actor.
 
+### Testing your own rules: `mirage test`
+
+`mirage test` runs **your** Suricata and Sigma rules against Mirage's labelled attacks and
+shows which ATT&CK techniques each rule catches, which rules are noisy, and which
+techniques nothing catches:
+
+```bash
+mirage test --rules detections/ --actor APT29,FIN7 --must-catch T1558.003 \
+            --junit mirage-test.xml --sarif mirage-test.sarif
+```
+
+It prints a technique-by-rule matrix, checks an optional expectations file ("sid 9100001
+catches T1003.006", "this rule must not fire"), and writes JSON, CSV, Markdown, JUnit and
+SARIF. A GitHub Action (`uses: 4161726f6e/mirage@<tag>`) runs it in CI with the job
+summary and code-scanning annotations on your rule files. See
+[docs/test-your-rules.md](https://github.com/4161726f6e/mirage/blob/main/docs/test-your-rules.md).
+
 ### Zeek logs
 
 The five Zeek log files include three non-standard columns at the end of each row: `label`, `mitre_phase`, and `mitre_ttp`. These carry ground-truth annotations for SIEM training.
@@ -462,6 +479,15 @@ Validation (subcommand):
   --fail-on-false-positives       fail rules that also match benign traffic
   --join-multiline    diagnostic: test Suricata rules with multi-line rules joined
   --home-net NET      Suricata HOME_NET (default: [10.0.0.0/8])
+
+Testing your rules (subcommand):
+  mirage test --rules PATH [RUN ...]   run your rules against labelled runs
+  --rules PATH        rule file or directory, repeatable (.rules = Suricata, .yml = Sigma)
+  --actor NAMES       generate runs for these actors (default: generic + all built-in)
+  --expect FILE       expectations: must_catch techniques, per-rule catches / fires
+  --must-catch LIST   techniques that must be caught
+  --fail-on-false-positives / --fail-on-gaps
+  --json / --csv / --markdown / --junit / --sarif FILE
 ```
 
 ## Programmatic API
