@@ -15,7 +15,7 @@ One command produces:
 | `exercise.pcapng` | PCAPNG with EPB frame comments encoding MITRE labels |
 | `exercise.json` | Manifest: topology, packet counts, full attack event log |
 | `exercise_report.pdf` | 15-page analytical report |
-| `exercise.sigma.yml` | Sigma rules — one SPECIFIC + one GENERIC per TTP |
+| `exercise.sigma.yml` | Sigma rules — SPECIFIC + GENERIC per attack step, built from what the run generated |
 | `exercise.rules` | Suricata IDS rules (SIDs 9000000+) |
 | `exercise_rules.md` | Analyst guide with false-positive notes |
 | `exercise_conn.log` | Zeek conn.log (with `label`/`mitre_phase`/`mitre_ttp` columns) |
@@ -170,53 +170,61 @@ See `docs/playbook_authoring.md` for the full YAML schema and generator referenc
 
 ### Sigma rules
 
-Each attack phase produces two rules in `exercise.sigma.yml`, each in its own YAML document:
+Rules are built from what the run generated: each attack step records which generator
+made it and what its packets contain, and every rule uses the field names of the logs
+Mirage writes next to it. Each step gets:
 
-- **SPECIFIC**: uses the actual IPs from this run — immediately usable as a regression test against the generated PCAP
-- **GENERIC**: TTP-class detection independent of IPs — production-ready for your SIEM
+- **GENERIC**: the behavior itself, with no value picked for the run — production-ready for your SIEM
+- **SPECIFIC**: the same logic narrowed to this run's hosts, names or accounts — a regression test against the generated PCAP
 
-Threshold detections (brute force, Kerberoasting, MFA fatigue) add a third document: a
-[Sigma correlation rule](https://github.com/SigmaHQ/sigma-specification) that counts the GENERIC rule's matches.
+Behaviors that need a count (sweeps, scans, brute force, Kerberoasting, MFA flooding,
+HTTP beaconing) have a GENERIC building block plus a
+[Sigma correlation rule](https://github.com/SigmaHQ/sigma-specification) that counts it.
+`mirage validate` checks that every rule loads and fires on its own run.
 
 ```yaml
-# SPECIFIC — matches this exact capture
-title: 'APT29 Credential Access (T1558.003) — Specific'
+# GENERIC — CREDENTIAL_ACCESS: T1558.003 (kerberoast)
+title: MITRE T1558.003 RC4 service ticket requested (building block) — Generic
+name: mirage_t1558_003_kerberoast_generic
 logsource:
-  product: windows
-  service: security
+    product: windows
+    service: security
 detection:
-  selection:
-    EventID: 4769
-    TicketEncryptionType: '0x17'
-    IpAddress: '10.2.0.7'
-  condition: selection
-level: high
+    selection:
+        EventID: 4769
+        TicketEncryptionType: '0x17'
+    filter_machine:
+        ServiceName|endswith: $
+    condition: selection and not filter_machine
+level: low
 ---
-# GENERIC — matches any RC4 service ticket request
-title: 'MITRE T1558.003 — Credential Access Detection'
-name: mirage_t1558_003_generic
-logsource:
-  product: windows
-  service: security
-detection:
-  selection:
-    EventID: 4769
-    TicketEncryptionType: '0x17'
-  condition: selection
-level: medium
----
-# GENERIC THRESHOLD — more than 3 matches per source IP in 10 seconds
-title: 'MITRE T1558.003 — Credential Access Threshold'
+# GENERIC THRESHOLD — more than 3 per IpAddress in 1m
+title: MITRE T1558.003 RC4 service ticket requested — Threshold
 correlation:
-  type: event_count
-  rules:
-    - mirage_t1558_003_generic
-  group-by:
-    - IpAddress
-  timespan: 10s
-  condition:
-    gt: 3
+    type: event_count
+    rules:
+        - mirage_t1558_003_kerberoast_generic
+    group-by:
+        - IpAddress
+    timespan: 1m
+    condition:
+        gt: 3
 level: medium
+---
+# SPECIFIC — CREDENTIAL_ACCESS: T1558.003 (kerberoast)
+title: Generic T1558.003 RC4 service tickets for this run's pivot — Specific
+logsource:
+    product: windows
+    service: security
+detection:
+    selection:
+        EventID: 4769
+        TicketEncryptionType: '0x17'
+        IpAddress:
+            - '::ffff:10.0.8.9'
+            - '10.0.8.9'
+    condition: selection
+level: high
 ```
 
 Convert to your SIEM with [pySigma](https://github.com/SigmaHQ/pySigma):
@@ -234,7 +242,10 @@ suricata -r exercise.pcapng -S exercise.rules -l /tmp/suricata_logs
 cat /tmp/suricata_logs/fast.log
 ```
 
-Rules use protocol-accurate byte patterns: Kerberoasting targets UDP/88 with the RC4 etype signature, EternalBlue targets TCP/445 with the SMBv1 magic bytes, DNS tunneling uses `dsize: >80` with a TXT qtype threshold.
+One rule per line. GENERIC rules match the behavior (an RC4-HMAC Kerberos service ticket,
+a DCE/RPC bind to the DRSUAPI or SVCCTL interface, an SMBv1 negotiate, a 30+ character
+base32 DNS label, a one-way HTTPS upload); SPECIFIC rules add this run's addresses or names.
+See [docs/detection_outputs.md](docs/detection_outputs.md) for the rules each generator gets.
 
 ### Checking the rules: `mirage validate`
 

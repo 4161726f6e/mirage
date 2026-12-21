@@ -106,8 +106,8 @@ phase_offsets:
 ```yaml
 chain:
   - phase: <phase_name>        # MITRE tactic name
-    ttp: <TTP_ID>              # e.g. T1558.003
-    mitre_key: <key>           # key in MITRE_TAGS dict (for detection rules)
+    ttp: <TTP_ID>              # e.g. T1558.003 — the label every packet and event of the step gets
+    mitre_key: <key>           # key in MITRE_TAGS; only used as the label when `ttp` is missing
     note: <string>             # description; supports {attacker_ip} {pivot_ip} {c2_ip} {dc_ip}
     wireshark_filter: <string> # Wireshark display filter; same token support
     analyst_note: <string>     # detection guidance — goes into Sigma rules and rules.md
@@ -119,6 +119,15 @@ chain:
         params:                # extra keyword args forwarded to the generator
           key: value
 ```
+
+### How labels and detection rules are chosen
+
+- The step's `ttp` is the ATT&CK label on its packets, Zeek rows and Windows events.
+  `mitre_key` is only a fallback for playbooks written without `ttp`.
+- Detection rules and Windows events follow the **generators** a step runs, not the
+  label. A step that runs `gen_ldap_recon` gets LDAP-enumeration rules whatever `ttp`
+  says, so a label you choose can never give the step rules for traffic it did not make.
+  `docs/detection_outputs.md` lists the rules each generator gets.
 
 ### `mitre_key` values
 
@@ -138,6 +147,13 @@ Must match a key in the `MITRE_TAGS` dict in `generator.py`:
 | `dns_tunnel` | T1071.004 | DNS tunneling |
 | `exfil_https` | T1041 | HTTPS exfiltration |
 | `wmi_exec` | T1047 | WMI execution |
+| `ldap_recon` | T1069.002 | LDAP enumeration of domain groups and accounts |
+| `dcsync` | T1003.006 | DCSync (directory replication) |
+| `mfa_fatigue` | T1621 | MFA request flooding |
+| `spearphish_link` | T1566.002 | Spear-phishing link |
+| `spearphish_attachment` | T1566.001 | Spear-phishing attachment |
+| `supply_chain` | T1195.002 | Software supply-chain compromise |
+| `exploit_public` | T1190 | Exploit a public-facing application |
 
 ### `src` tokens
 
