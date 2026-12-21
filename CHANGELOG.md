@@ -1,5 +1,15 @@
 ## [Unreleased]
 
+### Added
+- `mirage validate RUN...`: checks that every generated Suricata and Sigma rule loads in its
+  engine and fires on the run's own capture and logs, per rule and per ATT&CK technique,
+  using the PCAPNG and log labels as ground truth. Reports false positives, fields a rule
+  uses that the log lacks, and missing engines (as SKIPPED, never passed). Optional extra
+  `pip install ".[validate]"` adds pySigma. See docs/detection_outputs.md.
+- GitHub Actions CI (`.github/workflows/ci.yml`): tests on Python 3.10–3.13 with Suricata
+  installed, and a `validate-rules` job that generates an APT29 run and a generic run and
+  runs `mirage validate --require suricata,sigma` on them.
+
 ### Fixed
 - Generated `.sigma.yml` files are now valid YAML and load in pySigma. Multi-line
   detection selections were indented inconsistently, which made every rule with

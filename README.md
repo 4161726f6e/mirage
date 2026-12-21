@@ -236,6 +236,29 @@ cat /tmp/suricata_logs/fast.log
 
 Rules use protocol-accurate byte patterns: Kerberoasting targets UDP/88 with the RC4 etype signature, EternalBlue targets TCP/445 with the SMBv1 magic bytes, DNS tunneling uses `dsize: >80` with a TXT qtype threshold.
 
+### Checking the rules: `mirage validate`
+
+`mirage validate` checks that the rules a run wrote load in their engines and fire on
+that run's own capture and logs, per rule and per ATT&CK technique:
+
+```bash
+pip install -e ".[validate]"        # pySigma; install Suricata separately (apt install suricata)
+mirage validate exercise.pcapng      # or a directory of runs, or any file of the run
+```
+
+- **Suricata:** each rule must load (`suricata --engine-analysis`), and its alerts on the
+  run's capture are matched by packet number to the label Mirage wrote in that packet's
+  PCAPNG comment.
+- **Sigma:** each rule must load in pySigma, and is evaluated on the run's own Windows,
+  Sysmon and Zeek logs for its logsource; `event_count` correlation rules use a sliding window.
+
+A rule passes when it loads and matches at least one malicious packet or record of its own
+technique. Matches on benign traffic are listed as false positives
+(`--fail-on-false-positives` makes them fail). An engine that isn't installed is reported
+as SKIPPED, never as passed; `--require suricata,sigma` makes it a failure. Exit codes:
+0 pass, 1 a rule failed, 2 usage error, 3 required engine missing or nothing checked.
+`--json FILE` writes the full result. CI runs it on an APT29 run and a generic run.
+
 ### Zeek logs
 
 The five Zeek log files include three non-standard columns at the end of each row: `label`, `mitre_phase`, and `mitre_ttp`. These carry ground-truth annotations for SIEM training.
@@ -315,6 +338,15 @@ Output:
   --output FILE       output PCAPNG path (default: enterprise_output.pcapng)
   --no-report         skip PDF report generation
   --no-detections     skip Sigma/Suricata/Zeek/Windows event generation
+
+Validation (subcommand):
+  mirage validate RUN [RUN ...]   check a run's rules load and fire on its own output
+  --engines LIST      engines to check (default: suricata,sigma)
+  --require LIST      engines that must be installed (missing one = exit 3)
+  --json FILE         write the full result as JSON
+  --fail-on-false-positives       fail rules that also match benign traffic
+  --join-multiline    diagnostic: test Suricata rules with multi-line rules joined
+  --home-net NET      Suricata HOME_NET (default: [10.0.0.0/8])
 ```
 
 ## Programmatic API
@@ -360,7 +392,7 @@ print(f"Beacon: {profile.beacon_protocol} every {profile.beacon_interval_s}s")
 ```bash
 git clone https://github.com/4161726f6e/mirage.git
 cd mirage
-pip install -e ".[dev]"
+pip install -e ".[dev,validate]"
 
 # Verify it works
 python3 run.py --list-actors
@@ -373,6 +405,10 @@ pytest tests/ --cov=mirage --cov-report=term-missing
 
 # Lint
 ruff check mirage/
+
+# Check a run's generated rules load and fire (needs suricata for the Suricata half)
+python3 run.py --mode both --seed 42 --no-report --output-dir runs --output apt29.pcapng --threat-actor APT29
+python3 run.py validate runs/
 ```
 
 ### Adding a new generator

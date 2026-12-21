@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Tests (Python ${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install Suricata (for the validate tests)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends suricata
+          suricata -V
+      - name: Install Mirage
+        run: pip install -e ".[dev,validate]"
+      - name: Run tests
+        run: pytest
+
+  validate-rules:
+    # Generates real runs and checks that every rule Mirage wrote loads in its engine
+    # and fires on that run's own capture and logs. Missing engines fail the job.
+    name: Generated rules load and fire
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Suricata
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends suricata
+          suricata -V
+      - name: Install Mirage
+        run: pip install -e ".[validate]"
+      - name: Generate runs
+        run: |
+          mirage --mode both --users 40 --duration 1800 --seed 42 --no-report \
+                 --threat-actor APT29 --output-dir runs --output apt29.pcapng
+          mirage --mode both --users 40 --duration 1800 --seed 42 --no-report \
+                 --output-dir runs --output generic.pcapng
+      - name: mirage validate
+        run: mirage validate runs/ --require suricata,sigma --json validate-report.json
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: validate-report
+          path: validate-report.json

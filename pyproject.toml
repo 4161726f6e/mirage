@@ -44,6 +44,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# `mirage validate`: Sigma checks need pySigma. Suricata checks need the suricata
+# binary (Suricata 6 or later), which is installed separately, e.g. apt install suricata.
+validate = [
+    "pySigma>=0.11",
+]
 dev = [
     "pytest>=7.0",
     "pytest-cov>=4.0",

@@ -5802,6 +5802,11 @@ def generate_windows_events(ctx: "AttackContext", labeled: list,
 
 
 def main():
+    # Subcommand: `mirage validate RUN...` checks a run's rules against its own output.
+    if len(sys.argv) > 1 and sys.argv[1] == "validate":
+        from mirage.validate import main as validate_main
+        sys.exit(validate_main(sys.argv[2:]))
+
     ap = argparse.ArgumentParser(
         description="Mirage — enterprise network traffic simulation",
         formatter_class=argparse.RawDescriptionHelpFormatter,

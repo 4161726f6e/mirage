@@ -121,6 +121,38 @@ Rules use protocol-appropriate detection:
 
 ---
 
+## Checking the rules (`mirage validate`)
+
+```bash
+mirage validate exercise.pcapng --json validate.json
+```
+
+For each rule in the run's `.rules` and `.sigma.yml`, validate reports whether it loads in
+its engine and whether it fires on the run's own data:
+
+| Check | Suricata | Sigma |
+|-------|----------|-------|
+| Load | `suricata --engine-analysis`; errors mapped to the rule's lines | pySigma, including the parsed condition and correlation references |
+| Fire | `suricata -r` on the run's capture; each alert's packet number is matched to the PCAPNG comment label | the rule is evaluated on the run's log for its logsource (`_events.json` Security/System, `_sysmon.json`, `_<category>.log` for Zeek); `event_count` correlations use a sliding window |
+
+Verdict per rule: **PASS** when it loads and matches at least one packet or record that
+Mirage labeled malicious with the rule's own technique. Otherwise **FAIL**, with the reason:
+did not load (with the engine's error), did not fire (with any fields the rule uses that
+the log does not have), fired only on other techniques or benign traffic, or no log for its
+logsource in the run. Matches on benign traffic are shown as false positives.
+
+Missing engines are reported as SKIPPED and never count as a pass. Exit codes: 0 every
+checked rule passed, 1 a rule failed, 2 usage error, 3 a `--require`d engine was missing or
+nothing could be checked. `--join-multiline` is a diagnostic that tests a copy of the
+Suricata file with each multi-line rule on one line, to show what else needs fixing.
+
+Sigma matching is done by validate itself, on pySigma's parsed form of each rule
+(`contains`, `startswith`, `endswith`, wildcards, `re`, `gt/gte/lt/lte`, `cidr`, lists,
+`and/or/not`). Field names are matched exactly as they appear in Mirage's logs, with no
+SIEM field mapping, so it shows whether a rule fits Mirage's own output.
+
+---
+
 ## Zeek logs
 
 Five TSV files with standard Zeek headers plus three extension columns.
