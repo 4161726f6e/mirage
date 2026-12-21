@@ -16,7 +16,7 @@ description: >
   Kerberoasting for privilege escalation.
 mitre_group_id: G9998
 references:
-  - https://github.com/YOUR_ORG/mirage/blob/main/docs/playbook_authoring.md
+  - https://github.com/4161726f6e/mirage/blob/main/docs/playbook_authoring.md
 
 beacon_protocol: https
 beacon_interval_s: 90

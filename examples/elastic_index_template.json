@@ -1,0 +1,34 @@
+{
+  "index_patterns": [
+    "mirage-*"
+  ],
+  "template": {
+    "mappings": {
+      "dynamic_templates": [
+        {
+          "strings_as_keyword": {
+            "match_mapping_type": "string",
+            "mapping": {
+              "type": "keyword",
+              "ignore_above": 8191
+            }
+          }
+        }
+      ],
+      "properties": {
+        "@timestamp": {
+          "type": "date"
+        },
+        "LogonType": {
+          "type": "long"
+        },
+        "EventID": {
+          "type": "long"
+        },
+        "ts": {
+          "type": "double"
+        }
+      }
+    }
+  }
+}
