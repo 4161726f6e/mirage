@@ -372,10 +372,10 @@ def test_suricata_load_and_fire_against_labeled_packets(tmp_path):
 
 @needs_sigma
 def test_validate_on_a_generated_run(tmp_path):
-    """validate reads every file a real run writes and returns a verdict for each rule.
+    """validate reads every file a real run writes and every rule the run wrote passes.
 
-    This does not assert that the rules pass: the generator's rules are not all correct
-    yet, and `mirage validate` in CI is what reports that."""
+    Sigma is checked here; tests/test_rule_generation.py checks both engines for every
+    built-in actor when Suricata is installed."""
     out = tmp_path / "run.pcapng"
     p = subprocess.run([sys.executable, os.path.join(ROOT, "run.py"), "--mode", "both",
                         "--users", "10", "--duration", "120", "--seed", "7", "--no-report",
@@ -387,3 +387,4 @@ def test_validate_on_a_generated_run(tmp_path):
     sig = res.engines["sigma"]
     assert sig.rules and all(r.loaded for r in sig.rules)       # Sigma file loads since PR #1
     assert res.techniques
+    assert [r.rule_id for r in sig.rules if r.status != V.PASS] == []

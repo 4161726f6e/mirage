@@ -49,12 +49,14 @@ jobs:
           suricata -V
       - name: Install Mirage
         run: pip install -e ".[validate]"
-      - name: Generate runs
+      - name: Generate runs (the generic chain and every built-in actor)
         run: |
           mirage --mode both --users 40 --duration 1800 --seed 42 --no-report \
-                 --threat-actor APT29 --output-dir runs --output apt29.pcapng
-          mirage --mode both --users 40 --duration 1800 --seed 42 --no-report \
                  --output-dir runs --output generic.pcapng
+          for actor in APT29 FIN7 LAPSUS Lazarus VoltTyphoon; do
+            mirage --mode both --users 40 --duration 1800 --seed 42 --no-report \
+                   --threat-actor "$actor" --output-dir runs --output "${actor,,}.pcapng"
+          done
       - name: mirage validate
         run: mirage validate runs/ --require suricata,sigma --json validate-report.json
       - name: Upload report

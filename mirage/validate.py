@@ -229,6 +229,67 @@ def read_pcapng_labels(path: str) -> Dict[int, dict]:
     return labels
 
 
+def read_pcapng_flow_labels(path: str) -> Dict[tuple, dict]:
+    """Labels of malicious packets keyed by their conversation (proto, endpoint, endpoint).
+
+    Suricata raises some alerts with no packet number (on stream reassembly or at flow
+    end); those are matched to the run's labels by conversation instead."""
+    out: Dict[tuple, dict] = {}
+    labels = read_pcapng_labels(path)
+    if not labels:
+        return out
+    with open(path, "rb") as f:
+        data = f.read()
+    pos, n, endian = 0, 0, "<"
+    while pos + 12 <= len(data):
+        btype = struct.unpack_from(endian + "I", data, pos)[0]
+        if btype == 0x0A0D0D0A:
+            endian = "<" if data[pos + 8:pos + 12] == b"\x4d\x3c\x2b\x1a" else ">"
+        blen = struct.unpack_from(endian + "I", data, pos + 4)[0]
+        if blen < 12 or pos + blen > len(data):
+            break
+        if btype in (6, 2, 3):
+            n += 1
+            lab = labels.get(n)
+            if lab and lab.get("label") == "malicious" and btype != 3:
+                cap_len = struct.unpack_from(endian + "I", data, pos + 20)[0]
+                key = _flow_key(data[pos + 28:pos + 28 + cap_len])
+                if key and key not in out:
+                    out[key] = lab
+        pos += blen
+    return out
+
+
+def _flow_key(frame: bytes) -> Optional[tuple]:
+    """(proto, (ip, port), (ip, port)) of an Ethernet/IPv4 TCP or UDP frame, endpoints sorted."""
+    off, etype = 14, frame[12:14] if len(frame) >= 14 else b""
+    while etype in (b"\x81\x00", b"\x88\xa8") and len(frame) >= off + 4:
+        etype, off = frame[off + 2:off + 4], off + 4
+    if etype != b"\x08\x00" or len(frame) < off + 20:
+        return None
+    ihl = (frame[off] & 0x0F) * 4
+    proto = frame[off + 9]
+    if proto not in (6, 17) or len(frame) < off + ihl + 4:
+        return None
+    src = ".".join(str(b) for b in frame[off + 12:off + 16])
+    dst = ".".join(str(b) for b in frame[off + 16:off + 20])
+    sp, dp = struct.unpack_from(">HH", frame, off + ihl)
+    a, b = (src, sp), (dst, dp)
+    return ("tcp" if proto == 6 else "udp",) + ((a, b) if a <= b else (b, a))
+
+
+def _eve_flow_key(e: dict) -> Optional[tuple]:
+    proto = str(e.get("proto", "")).lower()
+    if proto not in ("tcp", "udp"):
+        return None
+    try:
+        a = (e["src_ip"], int(e.get("src_port") or 0))
+        b = (e["dest_ip"], int(e.get("dest_port") or 0))
+    except (KeyError, ValueError):
+        return None
+    return (proto,) + ((a, b) if a <= b else (b, a))
+
+
 # ════════════════════════════════════════════════════════════════════════════
 # Suricata
 # ════════════════════════════════════════════════════════════════════════════
@@ -370,6 +431,7 @@ def check_suricata(run: RunFiles, labels: Dict[int, dict], binary: str, home_net
                 res.reason = "suricata wrote no eve.json (is eve-log enabled in its config?): " \
                              + _tail(p.stdout + p.stderr)
                 return res
+            flow_labels = None
             with open(eve, encoding="utf-8") as f:
                 for line in f:
                     try:
@@ -382,7 +444,12 @@ def check_suricata(run: RunFiles, labels: Dict[int, dict], binary: str, home_net
                     rr = by_sid.get(sid)
                     if rr is None:
                         continue
-                    lab = labels.get(int(e.get("pcap_cnt") or 0), {})
+                    if e.get("pcap_cnt"):
+                        lab = labels.get(int(e["pcap_cnt"]), {})
+                    else:   # alert raised without a packet: match by conversation
+                        if flow_labels is None:
+                            flow_labels = read_pcapng_flow_labels(run.pcap)
+                        lab = flow_labels.get(_eve_flow_key(e), {})
                     _count_hit(rr, lab.get("label", "benign"), lab.get("ttp", ""))
 
     for rr in by_sid.values():
