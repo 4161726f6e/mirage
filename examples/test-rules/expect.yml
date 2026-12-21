@@ -1,0 +1,19 @@
+# Expectations for the example rules, checked by `mirage test --expect` and in CI.
+# Techniques that must be caught by at least one rule in the chosen runs:
+must_catch:
+  - T1003.006      # DCSync (APT29)
+  - T1569.002      # remote service execution
+  - T1558.003      # Kerberoasting (FIN7)
+  - T1003.001      # LSASS access (FIN7)
+
+rules:
+  "9100001":
+    catches: [T1003.006]
+  "9100002":
+    catches: [T1569.002]
+  "LSASS opened with memory read rights":
+    catches: [T1003.001]
+  "9100004":
+    fires: false              # no chosen playbook exploits Log4Shell
+  "Shadow copies deleted with vssadmin":
+    fires: false              # no chosen playbook deletes shadow copies

@@ -1,0 +1,16 @@
+title: PsExec service installed
+id: 5f0f1a0e-9c1b-4d8e-9e57-0a7f5d1e0001
+status: experimental
+description: The PsExec service (PSEXESVC) was installed on a host.
+tags:
+  - attack.execution
+  - attack.t1569.002
+logsource:
+  product: windows
+  service: system
+detection:
+  selection:
+    EventID: 7045
+    ServiceName: PSEXESVC
+  condition: selection
+level: high

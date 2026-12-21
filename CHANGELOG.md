@@ -1,3 +1,27 @@
+## Unreleased
+
+### Added
+- `mirage test --rules PATH ...`: runs your own Suricata and Sigma rules against Mirage
+  runs (generated from built-in actors or your playbooks with a fixed seed, or read from
+  disk) and reports, per rule and per ATT&CK technique, what each rule caught, its hits on
+  benign traffic, and the executed techniques nothing caught. Prints a technique-by-rule
+  matrix; writes JSON, CSV, Markdown (job summary), JUnit and SARIF 2.1.0. An expectations
+  file (`--expect`) pins what each rule must catch or must not fire on, and `must_catch`
+  techniques. Lists the log sources and log fields your rules need that Mirage does not
+  produce, so a miss Mirage can't show is not mistaken for a broken rule. See
+  docs/test-your-rules.md.
+- `action.yml`: a GitHub Action that installs Suricata and Mirage and runs `mirage test`.
+- `examples/test-rules/`: example team rules (some catch, one noisy, one that misses
+  although its technique runs, two that should miss) with an expectations file. CI runs
+  the action on them.
+
+### Changed
+- `mirage validate`: Sigma rules with the `windash` modifier (and other value expansions)
+  are evaluated instead of reported as unsupported; Sigma's generic Windows log
+  categories (`process_creation`, `process_access`, `network_connection`, ...) map to the
+  matching Sysmon events; Suricata rules tagged `mitre_technique_id` (ET style) get their
+  technique; each rule result records its hits per technique (`hits_by_ttp` in the JSON).
+
 ## [1.3.0] — 2026-12-21
 
 The first release on PyPI, as `mirage-pcap`. On the generic chain and all five built-in

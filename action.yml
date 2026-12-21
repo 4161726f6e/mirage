@@ -1,0 +1,162 @@
+name: Mirage test your detection rules
+description: >-
+  Run your Suricata and Sigma rules against Mirage's labelled attack runs (built-in threat
+  actors or your playbooks) and report which ATT&CK techniques each rule catches, which
+  rules are noisy, and which techniques nothing catches. Writes JUnit, SARIF and a job summary.
+author: 4161726f6e
+branding:
+  icon: shield
+  color: purple
+
+inputs:
+  rules:
+    description: Rule files or directories, separated by spaces or new lines (.rules = Suricata, .yml/.yaml = Sigma).
+    required: true
+  actors:
+    description: Actors to generate runs for, comma-separated (APT29, FIN7, LAPSUS, Lazarus, VoltTyphoon, generic, or all).
+    required: false
+    default: all
+  playbooks-dir:
+    description: Directory of your own YAML playbooks; their names can then be used in actors.
+    required: false
+    default: ""
+  runs:
+    description: Existing Mirage runs to test against as well (files or directories, separated by spaces).
+    required: false
+    default: ""
+  seed:
+    description: Seed for generated runs, so every CI run tests against the same traffic.
+    required: false
+    default: "42"
+  users:
+    description: Users per generated run.
+    required: false
+    default: "40"
+  duration:
+    description: Seconds of traffic per generated run.
+    required: false
+    default: "1800"
+  expect:
+    description: Expectations file (YAML) with must_catch techniques and per-rule expectations.
+    required: false
+    default: ""
+  must-catch:
+    description: Techniques that must be caught, comma-separated (e.g. T1558.003,T1003.001).
+    required: false
+    default: ""
+  fail-on-false-positives:
+    description: Fail when a rule fires on benign traffic.
+    required: false
+    default: "false"
+  fail-on-gaps:
+    description: Fail when any executed technique is caught by no rule.
+    required: false
+    default: "false"
+  home-net:
+    description: Suricata HOME_NET (Mirage's network is 10.0.0.0/8).
+    required: false
+    default: "[10.0.0.0/8]"
+  suricata-config:
+    description: Your suricata.yaml (address and port groups your rules use).
+    required: false
+    default: ""
+  junit:
+    description: Where to write JUnit XML ("" to skip).
+    required: false
+    default: mirage-test.xml
+  sarif:
+    description: Where to write SARIF 2.1.0 ("" to skip). Upload it with github/codeql-action/upload-sarif.
+    required: false
+    default: mirage-test.sarif
+  json:
+    description: Where to write the full JSON result ("" to skip).
+    required: false
+    default: mirage-test.json
+  install-suricata:
+    description: Install Suricata with apt (Ubuntu runners). Set to false if your runner already has it.
+    required: false
+    default: "true"
+  python-version:
+    description: Python version to run Mirage with.
+    required: false
+    default: "3.12"
+
+outputs:
+  exit-code:
+    description: Exit code of mirage test (0 pass, 1 failure, 2 usage, 3 engine missing).
+    value: ${{ steps.test.outputs.exit-code }}
+  junit:
+    description: Path of the JUnit file.
+    value: ${{ inputs.junit }}
+  sarif:
+    description: Path of the SARIF file.
+    value: ${{ inputs.sarif }}
+  json:
+    description: Path of the JSON file.
+    value: ${{ inputs.json }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install Suricata
+      if: inputs.install-suricata == 'true'
+      shell: bash
+      run: |
+        if ! command -v suricata >/dev/null; then
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends suricata
+        fi
+        suricata -V
+
+    - name: Install Mirage (this action's own version)
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: python -m pip install --quiet "${ACTION_PATH}[validate]"
+
+    - name: mirage test
+      id: test
+      shell: bash
+      env:
+        IN_RULES: ${{ inputs.rules }}
+        IN_ACTORS: ${{ inputs.actors }}
+        IN_PLAYBOOKS_DIR: ${{ inputs.playbooks-dir }}
+        IN_RUNS: ${{ inputs.runs }}
+        IN_SEED: ${{ inputs.seed }}
+        IN_USERS: ${{ inputs.users }}
+        IN_DURATION: ${{ inputs.duration }}
+        IN_EXPECT: ${{ inputs.expect }}
+        IN_MUST_CATCH: ${{ inputs.must-catch }}
+        IN_FAIL_FP: ${{ inputs.fail-on-false-positives }}
+        IN_FAIL_GAPS: ${{ inputs.fail-on-gaps }}
+        IN_HOME_NET: ${{ inputs.home-net }}
+        IN_SURICATA_CONFIG: ${{ inputs.suricata-config }}
+        IN_JUNIT: ${{ inputs.junit }}
+        IN_SARIF: ${{ inputs.sarif }}
+        IN_JSON: ${{ inputs.json }}
+      run: |
+        args=(--require suricata,sigma --seed "$IN_SEED" --users "$IN_USERS" --duration "$IN_DURATION"
+              --home-net "$IN_HOME_NET" --markdown "$GITHUB_STEP_SUMMARY")
+        read -r -d '' -a rules <<< "$IN_RULES" || true
+        for r in "${rules[@]}"; do args+=(--rules "$r"); done
+        [ -n "$IN_ACTORS" ] && args+=(--actor "$IN_ACTORS")
+        [ -n "$IN_PLAYBOOKS_DIR" ] && args+=(--playbooks-dir "$IN_PLAYBOOKS_DIR")
+        [ -n "$IN_EXPECT" ] && args+=(--expect "$IN_EXPECT")
+        [ -n "$IN_MUST_CATCH" ] && args+=(--must-catch "$IN_MUST_CATCH")
+        [ "$IN_FAIL_FP" = "true" ] && args+=(--fail-on-false-positives)
+        [ "$IN_FAIL_GAPS" = "true" ] && args+=(--fail-on-gaps)
+        [ -n "$IN_SURICATA_CONFIG" ] && args+=(--suricata-config "$IN_SURICATA_CONFIG")
+        [ -n "$IN_JUNIT" ] && args+=(--junit "$IN_JUNIT")
+        [ -n "$IN_SARIF" ] && args+=(--sarif "$IN_SARIF")
+        [ -n "$IN_JSON" ] && args+=(--json "$IN_JSON")
+        read -r -d '' -a runs <<< "$IN_RUNS" || true
+        set +e
+        mirage test "${args[@]}" -- "${runs[@]}"
+        code=$?
+        set -e
+        echo "exit-code=$code" >> "$GITHUB_OUTPUT"
+        exit $code
