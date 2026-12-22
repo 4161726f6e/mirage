@@ -890,6 +890,24 @@ def client_hello(sni: str, profile: str = "chrome", alpn: list = None, psk: byte
         if early_data:
             exts.append(_ext_tls(42, b""))
         exts.append(_ext_tls(g1 ^ 0x1010 if (g1 ^ 0x1010) != g4 else g4 ^ 0x2020, b"\x00"))
+    elif profile == "go":
+        # Go crypto/tls (1.21+) default ClientHello: no GREASE, Go's own cipher list and a
+        # fixed extension order. Distinct JA3/JA4 from browsers and SChannel.
+        suites = [0x1301, 0x1302, 0x1303, 0xC02F, 0xC02B, 0xC030, 0xC02C, 0xCCA9, 0xCCA8,
+                  0xC013, 0xC009, 0xC014, 0xC00A, 0x009C, 0x009D, 0x002F, 0x0035, 0xC012, 0x000A]
+        exts = [_sni_ext(sni) if sni else b"", _ext_tls(23, b""),
+                _ext_tls(5, b"\x01\x00\x00\x00\x00"),
+                _ext_tls(10, _u16v(struct.pack(">HHHH", 0x001D, 0x0017, 0x0018, 0x0019))),
+                _ext_tls(11, b"\x01\x00"),
+                _ext_tls(13, _u16v(struct.pack(">11H", 0x0403, 0x0503, 0x0603, 0x0804, 0x0805,
+                                               0x0806, 0x0401, 0x0501, 0x0601, 0x0203, 0x0201))),
+                _alpn(alpn) if alpn else b"",
+                _ext_tls(43, _u8v(struct.pack(">HH", 0x0304, 0x0303))),
+                _ext_tls(51, _u16v(struct.pack(">HH", 0x001D, 32) + ks)),
+                _ext_tls(45, b"\x01\x01")]
+        exts = [e for e in exts if e]
+        if early_data:
+            exts.append(_ext_tls(42, b""))
     else:
         suites = [0x1302, 0x1301, 0xC02C, 0xC02B, 0xC030, 0xC02F, 0xC024, 0xC023, 0xC028, 0xC027,
                   0xC00A, 0xC009, 0xC014, 0xC013, 0x009D, 0x009C, 0x003D, 0x003C, 0x0035, 0x002F, 0x000A]

@@ -139,6 +139,50 @@ jobs:
           run python3 /opt/mirage/examples/to_ndjson.py runs/apt29.pcapng --out-dir ndjson/
           test -s ndjson/apt29_windows.ndjson
 
+  evade:
+    # Scores the generated rules against the network evasion forms and checks the scorer
+    # finds the known blind spot (an RC4 Kerberoast rule does not catch AES Kerberoasting).
+    name: Network evasion robustness
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Suricata
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends suricata
+          suricata -V
+      - name: Install Mirage
+        run: pip install -e ".[dev,validate]"
+      - name: Evasion unit tests (forms change traffic, evaded runs decode, scorer)
+        run: pytest tests/test_evasion.py -q
+      - name: mirage evade on the generic chain and APT29
+        run: |
+          mirage evade --actor generic --actor APT29 --require suricata,sigma \
+                       --json evade.json --markdown "$GITHUB_STEP_SUMMARY"
+      - name: Check the report
+        run: |
+          python3 - <<'PY2'
+          import json
+          data = json.load(open("evade.json"))
+          actors = {d["actor"]: d for d in data}
+          techs = {t["technique"]: t for t in actors["generic"]["techniques"]}
+          assert "kerberoast-aes" in techs["T1558.003"]["blind_spots"], techs["T1558.003"]
+          # the exfil one-way-upload rule is defeated by chunking / a port move
+          assert techs["T1041"]["blind_spots"], techs["T1041"]
+          # some rules are robust: an IOC rule on the C2 addresses survives SNI/port changes
+          assert techs["T1071.001"]["still_caught"], techs["T1071.001"]
+          print("evade report ok")
+          PY2
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: evade-report
+          path: evade.json
+
   test-action:
     # Runs this repository's own GitHub Action (mirage test) on the example team rules,
     # against APT29 and FIN7, with the example expectations file.

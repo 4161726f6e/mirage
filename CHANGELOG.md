@@ -4,6 +4,27 @@ Kerberos, SMB2, DCE/RPC and TLS packets that Zeek, Suricata and Wireshark decode
 they decode real traffic, so detections keyed on protocol fields see what they would see
 on a real network.
 
+### Added
+- **Network evasion forms** (`mirage/evasion.py`): 31 disguises of attack steps that public
+  tooling and reported intrusions use — a beacon on a new server name, with no SNI, on port
+  8443, or from a Go TLS client; HTTP C2 with a domain Host header, POST check-ins, a long
+  sleep or port 8080; DNS tunnelling in hex, short labels, CNAME records or low-and-slow;
+  HTTPS exfil in small chunks, on 8443 or with server replies; AES, slow or TCP Kerberoasting;
+  the LSA pipe reached as `\PIPE\lsass`; a renamed PsExec service or service control over RPC
+  on a dynamic TCP port; polite or connect() scans; a slow ping sweep; cookieless or slow RDP;
+  brand-subdomain, typosquat or other-brand phishing lookalikes; slow MFA push bombing; and
+  LDAP enumeration over LDAPS. Each decodes cleanly in Zeek, Suricata and Wireshark.
+- **`mirage --evasion FORM`** and **`--list-evasions`**: generate a disguised run (repeatable /
+  comma-separated), with each disguised step labelled `evasion=<form>` in its PCAPNG comment and
+  recorded on the run manifest.
+- **`mirage evade`**: score Suricata and Sigma rules — a run's own, or yours via `--rules` —
+  against every form that applies to a run, reporting per-rule and per-technique robustness and
+  any blind spot (a form after which no rule catches the technique). Output: text, JSON, CSV,
+  Markdown and JUnit; `--fail-under` and `--fail-on-blind-spots` for CI. Reuses `mirage test`'s
+  rule loading and `mirage validate`'s matchers. See `docs/network-evasion.md`.
+- The Zeek log export now recognises HTTP and TLS by their payload on any TCP port, not only
+  80 and 443, so rules that read `http.log`/`ssl.log` are scored fairly when a form moves a port.
+
 ### Changed
 - New `mirage/wire.py` builds the protocols to their specifications: Kerberos in DER
   (AS-REQ, pre-auth KRB-ERROR, AS-REP, TGS-REQ/REP, AP-REQ/REP), SPNEGO with Kerberos or
