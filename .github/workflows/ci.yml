@@ -32,6 +32,31 @@ jobs:
       - name: Run tests
         run: pytest
 
+  decode:
+    # Decodes a generated capture with TShark, Suricata and Zeek and fails on any malformed
+    # packet, parser error or Zeek weird on Kerberos, SMB2, DCE/RPC or TLS.
+    name: Packets decode in TShark, Suricata and Zeek
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install TShark and Suricata
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends tshark suricata
+          tshark -v | head -1
+          suricata -V
+      - name: Pull Zeek
+        run: docker pull zeek/zeek:9.0.2
+      - name: Install Mirage
+        run: pip install -e ".[dev]" cryptography
+      - name: Decode tests
+        env:
+          MIRAGE_ZEEK_IMAGE: zeek/zeek:9.0.2
+        run: pytest tests/test_wire.py -v
+
   validate-rules:
     # Generates real runs and checks that every rule Mirage wrote loads in its engine
     # and fires on that run's own capture and logs. Missing engines fail the job.

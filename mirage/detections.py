@@ -673,13 +673,26 @@ def _http_c2(g: Group, c: Ctx):
 
 
 def _https_c2(g: Group, c: Ctx):
-    s = [SuriRule("specific", "tls", _addr(g.clients, "$HOME_NET"), "any", _addr(g.servers, "$EXTERNAL_NET"),
-                  _ports(g.ports, "443"), "TLS session from this run's pivot to its C2 address",
-                  ["flow:established,to_server", "threshold: type limit, track by_src, count 1, seconds 60",
-                   "classtype:trojan-activity"], "high")]
+    # Other steps (phishing, exfiltration) can reach the same address over TLS, so the IOC
+    # rule also pins the beacon's server name when the capture shows one.
+    s = []
+    for name in g.sni[:2]:
+        s.append(SuriRule("specific", "tls", _addr(g.clients, "$HOME_NET"), "any",
+                          _addr(g.servers, "$EXTERNAL_NET"), _ports(g.ports, "443"),
+                          f"TLS session from this run's pivot to its C2 address ({name})",
+                          ["flow:established,to_server", "tls.sni", f'content:"{name}"', "nocase",
+                           "isdataat:!1,relative", "threshold: type limit, track by_src, count 1, seconds 60",
+                           "classtype:trojan-activity"], "high"))
+    if not s:
+        s = [SuriRule("specific", "tls", _addr(g.clients, "$HOME_NET"), "any", _addr(g.servers, "$EXTERNAL_NET"),
+                      _ports(g.ports, "443"), "TLS session from this run's pivot to its C2 address",
+                      ["flow:established,to_server", "threshold: type limit, track by_src, count 1, seconds 60",
+                       "classtype:trojan-activity"], "high")]
+    sel = {"id.orig_h": _ipval(g.clients), "id.resp_h": _ipval(g.servers)}
+    if g.sni:
+        sel["server_name"] = _ipval(g.sni[:2])
     sig = [SigmaRule("specific", "TLS from this run's pivot to its C2 address", ZEEK_SSL,
-                     {"selection": {"id.orig_h": _ipval(g.clients), "id.resp_h": _ipval(g.servers)},
-                      "condition": "selection"}, ["None in this capture"], "high")]
+                     {"selection": sel, "condition": "selection"}, ["None in this capture"], "high")]
     notes = ["No GENERIC rule: a long-interval HTTPS beacon has no single-packet or single-log-line "
              "signature. Hunt it with periodicity analysis over conn.log or ssl.log; the SPECIFIC "
              "rules are IOC rules for this capture."]
