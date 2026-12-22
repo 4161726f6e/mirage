@@ -78,6 +78,7 @@ from scapy.all import (
     Raw, STP,
 )
 from scapy.utils import PcapNgWriter
+from mirage import wire as _wire
 
 # ── Constants ───────────────────────────────────────────────────────────────
 
@@ -364,7 +365,10 @@ def build_topology(n_subnets: int, n_users: int, n_servers: int, seed: int) -> T
         "dc_mac":      infra["dc1"].mac,
         "gateways":    {name: sn.gateway_mac for name,sn in subnets.items()},
         "gateway_ips": {name: sn.gateway_ip  for name,sn in subnets.items()},
+        "names":       {h.ip: h.hostname for h in list(infra.values()) + user_hosts},
     }
+    _HOST_NAMES.clear()
+    _HOST_NAMES.update(topo_meta["names"])
     return subnets, user_hosts, topo_meta
 
 # ── Timing helpers ────────────────────────────────────────────────────────────
@@ -657,8 +661,13 @@ def _ip(src: str, dst: str, ttl: int = None, os_ttl: int = 128) -> object:
               id=_next_ip_id(src, effective_ttl))
 
 def _tcp_hs(pkts: list, src: str, dst: str, sp: int, dp: int,
-             t: float, host: 'Host', dst_mac: str, vlan: int = 0):
-    """3-way handshake with OS-accurate TCP options and per-host IP.id."""
+             t: float, host: 'Host', dst_mac: str, vlan: int = 0,
+             server_ttl: int = None, rtt: float = None):
+    """3-way handshake with OS-accurate TCP options and per-host IP.id.
+
+    server_ttl: IP TTL of the SYN-ACK (default: 64, as before).
+    rtt: when given, the SYN-ACK arrives one rtt after the SYN and the ACK just after it,
+         and the SYN-ACK carries TCP timestamps only if the SYN did (RFC 7323)."""
     sc = random.randint(1_000_000, 4_000_000_000)
     ss = random.randint(1_000_000, 4_000_000_000)
     sm = host.mac; dm = dst_mac
@@ -671,15 +680,24 @@ def _tcp_hs(pkts: list, src: str, dst: str, sp: int, dp: int,
             cli_ts = opt[1][0]; break
 
     syn    = _eth(sm,dm,vlan)/_ip(src,dst,host.os_ttl)/TCP(sport=sp,dport=dp,flags="S",seq=sc,options=syn_opts)
-    synack = _eth(dm,sm,vlan)/_ip(dst,src,os_ttl=64)/TCP(sport=dp,dport=sp,flags="SA",seq=ss,ack=sc+1,
-                                                          options=_tcp_opts_synack(64,dst,cli_ts))
+    if rtt is None:
+        sa_opts = _tcp_opts_synack(64,dst,cli_ts)
+    else:
+        sa_opts = _tcp_opts_synack(64 if any(isinstance(o, tuple) and o[0] == "Timestamp" for o in syn_opts)
+                                   else 128, dst, cli_ts)
+    synack = (_eth(dm,sm,vlan)/(_ip(dst,src,os_ttl=64) if server_ttl is None else _ip(dst,src,server_ttl))/
+              TCP(sport=dp,dport=sp,flags="SA",seq=ss,ack=sc+1,window=8192 if rtt is None else _tcp_window(64),
+                  options=sa_opts))
     win_c = _tcp_window(host.os_ttl)
     win_s = _tcp_window(64)   # servers typically Linux
-    ts_c  = _tcp_ts_opts(src)
+    ts_c  = _tcp_ts_opts(src) if (rtt is None or cli_ts) else []
     ts_s  = _tcp_ts_opts(dst, cli_ts)
     ack   = _eth(sm,dm,vlan)/_ip(src,dst,host.os_ttl)/TCP(sport=sp,dport=dp,flags="A",
                 seq=sc+1,ack=ss+1,window=win_c,options=ts_c)
-    syn.time=t; synack.time=t+jit(.02); ack.time=t+jit(.04)
+    if rtt is None:
+        syn.time=t; synack.time=t+jit(.02); ack.time=t+jit(.04)
+    else:
+        syn.time=t; synack.time=t+rtt; ack.time=t+rtt+random.uniform(0.00003, 0.0003)
     pkts.extend([syn,synack,ack])
     return sc+1, ss+1, win_c, win_s
 
@@ -1087,103 +1105,43 @@ def gen_http(pkts: list, host: Host, server_ip: str, hostname: str, path: str,
 
 def gen_tls(pkts: list, host: Host, server_ip: str, sni: str, off: float,
             gw_mac: str = "", vlan: int = 0):
-    sp = random.randint(49152,65535); t = off
-    dm = gw_mac or "ff:ff:ff:ff:ff:ff"
-    sc, ss, _wc, _ws = _tcp_hs(pkts, host.ip, server_ip, sp, 443, t, host, dm, vlan)
-    sni_b = sni.encode()
-    rand32 = bytes(random.randint(0,255) for _ in range(32))
-
-    sni_ext = (b"\x00\x00" + struct.pack(">H",len(sni_b)+5) +
-               struct.pack(">H",len(sni_b)+3) + b"\x00" +
-               struct.pack(">H",len(sni_b)) + sni_b)
-    body = (b"\x03\x03" + rand32 +
-            b"\x20" + rand32 +
-            b"\x00\x1e\x13\x01\x13\x02\x13\x03" +                 # 15 cipher suites
-            b"\xc0\x2b\xc0\x2c\xc0\x2f\xc0\x30" +
-            b"\xcc\xa8\xcc\xa9\x00\x9e\x00\x9f" +
-            b"\x00\x9c\x00\x9d\x00\x35\x00\x2f\x01\x00" +
-            struct.pack(">H", len(sni_ext)) + sni_ext)          # extensions length, then SNI
-    ch_inner = b"\x01" + len(body).to_bytes(3, "big") + body   # handshake type + real length
-    ch = b"\x16\x03\x01" + struct.pack(">H",len(ch_inner)) + ch_inner
-    _rcp = _eth_ip_tcp(host.mac,dm,host.ip,server_ip,sp,443,sc,ss,_TCP_PA,_tcp_window(128),ch,vlan)
-    _cp = Ether(_rcp); _cp.time = t+.05; _cp._cached_raw = _rcp
-    pkts.append(_cp); sc += len(ch)
-
-    rand32s = bytes(random.randint(0,255) for _ in range(32))
-    sh_inner = (b"\x02\x00\x00\x49\x03\x03" + rand32s +
-                b"\x00\x13\x01\x00\x00\x1f\x00\x2b\x00\x02\x03\x04" +
-                b"\x00\x33\x00\x02\x00\x17\xff\x01\x00\x01\x00")
-    sh = b"\x16\x03\x03" + struct.pack(">H",len(sh_inner)) + sh_inner
-    ccs = b"\x14\x03\x03\x00\x01\x01"
-    enc = (b"\x17\x03\x03" + struct.pack(">H",23) +
-           bytes(random.randint(0,255) for _ in range(23)))
-    server_hello = sh + ccs + enc
-    _rsh = _eth_ip_tcp(dm,host.mac,server_ip,host.ip,443,sp,ss,sc,_TCP_PA,_tcp_window(64),server_hello,vlan)
-    _sh = Ether(_rsh); _sh.time = t+jit(.08); _sh._cached_raw = _rsh
-    pkts.append(_sh); ss += len(server_hello)
-
-    app_size = random.randint(300,1400)
-    app = (b"\x14\x03\x03\x00\x01\x01\x17\x03\x03" +
-           struct.pack(">H",app_size) +
-           _tls_app_data(app_size))   # entropy-matched ciphertext
-    _raf = _eth_ip_tcp(host.mac,dm,host.ip,server_ip,sp,443,sc,ss,_TCP_PA,_tcp_window(128),app,vlan)
-    _af = Ether(_raf); _af.time = t+jit(.12); _af._cached_raw = _raf
-    pkts.append(_af); sc += len(app)
-
-    resp_size = random.randint(500,4096)
-    resp = (b"\x17\x03\x03" + struct.pack(">H",resp_size) +
-            _tls_app_data(resp_size))   # high-entropy encrypted
-    _rrd = _eth_ip_tcp(dm,host.mac,server_ip,host.ip,443,sp,ss,sc,_TCP_PA,_tcp_window(64),resp,vlan)
-    _rd = Ether(_rrd); _rd.time = t+jit(.2); _rd._cached_raw = _rrd
-    pkts.append(_rd); ss += len(resp)
-    _tcp_fin(pkts,host.ip,server_ip,sp,443,sc,ss,t+.5,host,dm,vlan)
+    """Full TLS session (TLS 1.3 or 1.2 with certificates) with request and response data."""
+    _tls_session(pkts, host, server_ip, sni, off, gw_mac or "ff:ff:ff:ff:ff:ff", vlan,
+                 up=random.randint(300, 1400), down=random.randint(500, 4096))
 
 def gen_smb(pkts: list, host: Host, server_ip: str, share: str, off: float,
             gw_mac: str = "", vlan: int = 0):
-    sp = random.randint(49152,65535); t = off
+    """SMB 3.1.1 file access: negotiate, Kerberos session setup, tree connect, open,
+    read (or write), close, tree disconnect."""
     dm = gw_mac or "ff:ff:ff:ff:ff:ff"
-    sc, ss, _wc, _ws = _tcp_hs(pkts, host.ip, server_ip, sp, 445, t, host, dm, vlan)
-
-    neg_body = (b"\x24\x00\x03\x00\x7f\x00\x00\x00\x7f\x00\x00\x00" +
-                bytes(16) + b"\x00\x00\x00\x00\x00\x00\x00\x00" +
-                b"\x02\x02\x10\x02\x00\x03")
-    smb2_hdr = (bytes(4) + b"\xfeSMB\x40\x00\x00\x00\x00\x00\x00\x00\x00\x00" +
-                b"\x1f\x00\x00\x00\x00\x00\x00\x00\x00\x00" +
-                b"\x01\x00\x00\x00\x00\x00\x00\x00" +
-                b"\xff\xfe\xff\xfe\x00\x00\x00\x00" + bytes(16))
-    neg_req = smb2_hdr + neg_body
-    neg_req = struct.pack(">I", len(neg_req)-4) + neg_req[4:]
-    np = (_eth(host.mac,dm,vlan)/_ip(host.ip,server_ip,host.os_ttl)/
-          TCP(sport=sp,dport=445,flags="PA",seq=sc,ack=ss,window=_tcp_window(128))/Raw(load=neg_req))
-    np.time = t+.05; pkts.append(np); sc += len(neg_req)
-
-    neg_resp = bytes(4) + b"\xfeSMB" + bytes(8) + b"\x00\x00\x00\x00\x00\x00\x01\x00" + bytes(20) + b"\x00\x03" + bytes(100)
-    nr = (_eth(dm,host.mac,vlan)/_ip(server_ip,host.ip,_external_ttl())/
-          TCP(sport=445,dport=sp,flags="PA",seq=ss,ack=sc,window=_tcp_window(64))/Raw(load=neg_resp))
-    nr.time = t+jit(.01); pkts.append(nr); ss += len(neg_resp)
-
-    ntlm_neg = (b"\x4e\x54\x4c\x4d\x53\x53\x50\x00\x01\x00\x00\x00" +
-                b"\x97\x82\x08\xe2" + bytes(16) +
-                b"\x0a\x00\x61\x4a\x00\x00\x00\x0f")
-    sess = (bytes(4) + b"\xfeSMB" + bytes(8) + b"\x00\x00\x00\x00\x01\x00\x01\x00" +
-            bytes(20) + b"\x19\x00\x00\x00\x01\x00\x7f\x00\x00\x00\x00\x00\x00\x00\x58\x00" +
-            struct.pack("<H",len(ntlm_neg)) + bytes(8) + ntlm_neg)
-    ss_pkt = (_eth(host.mac,dm,vlan)/_ip(host.ip,server_ip,host.os_ttl)/
-              TCP(sport=sp,dport=445,flags="PA",seq=sc,ack=ss,window=_tcp_window(128))/Raw(load=sess))
-    ss_pkt.time = t+jit(.02); pkts.append(ss_pkt); sc += len(sess)
-
-    # Use realistic share path — SMB path entropy matters for detection
-    share_path = f"\\\\{server_ip}\\{share}".encode("utf-16-le")
-    tree = (bytes(4) + b"\xfeSMB" + bytes(8) + b"\x00\x00\x00\x00\x03\x00\x01\x00" +
-            bytes(20) + b"\x09\x00\x00\x00\x48\x00" +
-            struct.pack("<H",len(share_path)) + share_path)
-    tp = (_eth(host.mac,dm,vlan)/_ip(host.ip,server_ip,host.os_ttl)/
-          TCP(sport=sp,dport=445,flags="PA",seq=sc,ack=ss,window=_tcp_window(128))/Raw(load=tree))
-    tp.time = t+jit(.03); pkts.append(tp); sc += len(tree)
-
-    ack = _eth(dm,host.mac,vlan)/_ip(server_ip,host.ip,_external_ttl())/TCP(sport=445,dport=sp,flags="A",seq=ss,ack=sc)
-    ack.time = t+jit(.04); pkts.append(ack)
-    _tcp_fin(pkts,host.ip,server_ip,sp,445,sc,ss,t+.3,host,dm,vlan)
+    server = _name_of(server_ip) or f"filesvr.{DOMAIN}"
+    conv, smb = _smb_open(pkts, host, server_ip, server, off, dm, vlan)
+    _smb_auth_kerberos(conv, smb, host, server)
+    _smb_tree(conv, smb, f"\\\\{server}\\{share}", pipe=False)
+    path = _smb_filename().decode("ascii", "replace").lstrip("\\")
+    path = path.split("\\", 1)[1] if "\\" in path else path
+    is_text = path.lower().endswith((".ps1", ".bat", ".ini", ".txt", ".csv"))
+    size = random.randint(600, 6000) if is_text else random.randint(8000, 48000)
+    writing = random.random() < 0.2
+    conv.c(smb.create_req(path, access=0x0012019F if writing else 0x00120089,
+                          disposition=5 if writing else 1, options=0x44 if writing else 0x40,
+                          oplock=0xFF))
+    resp, fid = smb.create_resp(conv.t, 0 if writing else size, created=writing)
+    conv.s(resp)
+    data = _file_bytes(size, is_text)
+    if writing:
+        conv.c(smb.write_req(fid, data), gap=random.uniform(0.0005, 0.004))
+        conv.s(smb.write_resp(len(data)))
+    else:
+        conv.c(smb.read_req(fid, min(size, 65536)), gap=random.uniform(0.0003, 0.002))
+        conv.s(smb.read_resp(data[:65536]))
+    conv.c(smb.close_req(fid), gap=random.uniform(0.001, 0.05))
+    conv.s(smb.close_resp())
+    conv.c(smb.tree_disconnect_req(), gap=random.uniform(0.01, 0.3))
+    conv.s(smb.tree_disconnect_resp())
+    conv.c(smb.logoff_req(), gap=random.uniform(0.001, 0.01))
+    conv.s(smb.logoff_resp())
+    conv.close(gap=random.uniform(0.001, 0.02))
 
 def gen_ssh(pkts: list, host: Host, server_ip: str, off: float,
             gw_mac: str = "", vlan: int = 0, dur: int = 30):
@@ -1220,18 +1178,29 @@ def gen_ssh(pkts: list, host: Host, server_ip: str, off: float,
     _tcp_fin(pkts,host.ip,server_ip,sp,22,sc,ss,t+dur,host,dm,vlan)
 
 def gen_kerberos(pkts: list, host: Host, off: float, topo: dict, vlan: int = 0):
-    t  = off
-    sp = random.randint(49152,65535)
+    """Windows logon: AS-REQ, KRB-ERROR (pre-auth required), AS-REQ with PA-ENC-TIMESTAMP,
+    AS-REP, then service tickets for the workstation itself and LDAP on the DC."""
     dc = topo["dc_ip"]; dc_mac = topo["dc_mac"]
-    for req_t, rep_t, delta in [(10,11,0),(12,13,.1)]:
-        rq = (_eth(host.mac,dc_mac,vlan)/_ip(host.ip,dc,host.os_ttl)/
-              UDP(sport=sp,dport=88)/
-              Raw(load=bytes([0x6a,req_t,0,0])+bytes(random.randint(0,255) for _ in range(200))))
-        rq.time = t+delta; pkts.append(rq)
-        rp = (_eth(dc_mac,host.mac,vlan)/_ip(dc,host.ip)/
-              UDP(sport=88,dport=sp)/
-              Raw(load=bytes([0x6b,rep_t,0,0])+bytes(random.randint(0,255) for _ in range(600))))
-        rp.time = t+delta+jit(.008); pkts.append(rp)
+    dcn = _name_of(dc, topo) or f"dc01.{DOMAIN}"
+    user = host.username
+    t = off
+    req1 = _wire.krb_as_req(user, REALM, host.hostname, random.getrandbits(31), preauth=False)
+    err = _wire.krb_error(_wire.KDC_ERR_PREAUTH_REQUIRED, REALM, ("krbtgt", REALM), t,
+                          edata=_wire.preauth_required_edata(user, REALM))
+    t = _wire.udp_exchange(_g(), pkts, host, dc, dc_mac, 88, t,
+                           [(True, req1, 0.0), (False, err, random.uniform(0.0005, 0.003))], vlan)
+    req2 = _wire.krb_as_req(user, REALM, host.hostname, random.getrandbits(31), preauth=True)
+    rep, tgt = _wire.krb_as_rep(user, REALM, random.randint(700, 840))
+    _krb_tgts[host.ip] = tgt
+    t = _wire.udp_exchange(_g(), pkts, host, dc, dc_mac, 88, t,
+                           [(True, req2, random.uniform(0.001, 0.004)),
+                            (False, rep, random.uniform(0.002, 0.009))], vlan)
+    for sname in (("host", host.hostname.lower()), ("ldap", dcn)):
+        req = _wire.krb_tgs_req(tgt, REALM, sname, random.getrandbits(31))
+        rep = _wire.krb_tgs_rep(user, REALM, sname, ticket_len=random.randint(780, 940))
+        t = _wire.udp_exchange(_g(), pkts, host, dc, dc_mac, 88, t,
+                               [(True, req, random.uniform(0.004, 0.04)),
+                                (False, rep, random.uniform(0.002, 0.007))], vlan)
 
 def gen_ldap(pkts: list, host: Host, off: float, topo: dict, vlan: int = 0):
     sp = random.randint(49152,65535); t = off
@@ -1523,39 +1492,19 @@ def gen_smtp(pkts: list, host: Host, server_ip: str, off: float,
 
 def gen_imap_idle(pkts: list, host: Host, server_ip: str, off: float,
                   dur: int = 120, gw_mac: str = "", vlan: int = 0):
-    """IMAP IDLE — Outlook desktop keeps a persistent connection for push notification."""
-    sp  = random.randint(49152, 65535)
-    t   = off
-    dm  = gw_mac or "ff:ff:ff:ff:ff:ff"
-    sc, ss, _wc, _ws = _tcp_hs(pkts, host.ip, server_ip, sp, 993, t, host, dm, vlan)
-
-    # TLS handshake (IMAPS = TLS from the start)
-    rand32 = bytes(random.randint(0,255) for _ in range(32))
-    ch_inner = (b"\x01\x00\x00\xed\x03\x03" + rand32 +
-                b"\x20" + rand32 + b"\x00\x08\x13\x01\x13\x02\x13\x03\xc0\x2b\x01\x00")
-    ch = b"\x16\x03\x01" + len(ch_inner).to_bytes(2,"big") + ch_inner
-    cp = (_eth(host.mac,dm,vlan)/_ip(host.ip,server_ip,host.os_ttl)/
-          TCP(sport=sp,dport=993,flags="PA",seq=sc,ack=ss,window=_tcp_window(128))/Raw(load=ch))
-    cp.time = t+0.05; pkts.append(cp); sc += len(ch)
-
-    # Simulate encrypted IMAP IDLE keepalives every 28 minutes (well under 30min server timeout)
-    # Each keepalive = small encrypted blob
-    idle_interval = 1680   # 28 minutes
+    """IMAPS (TLS from the start) with IDLE keepalives every 28 minutes, as Outlook does."""
+    dm = gw_mac or "ff:ff:ff:ff:ff:ff"
+    name = _name_of(server_ip) or f"mail.{DOMAIN}"
+    conv = _tls_session(pkts, host, server_ip, name, off, dm, vlan, port=993, profile="schannel",
+                        alpn=[], up=random.randint(60, 200), down=random.randint(200, 600), close=False)
+    tls13 = conv.tls13
+    idle_interval = 1680
     n_idles = max(1, dur // idle_interval)
-    for i in range(n_idles):
-        idle_payload = (b"\x17\x03\x03\x00\x20" +
-                        bytes(random.randint(0,255) for _ in range(32)))
-        kp = (_eth(host.mac,dm,vlan)/_ip(host.ip,server_ip,host.os_ttl)/
-              TCP(sport=sp,dport=993,flags="PA",seq=sc,ack=ss,window=_tcp_window(128))/Raw(load=idle_payload))
-        kp.time = t + (i+1)*idle_interval; pkts.append(kp); sc += len(idle_payload)
-        # Server sends EXIST response (tiny encrypted ACK)
-        exist = (b"\x17\x03\x03\x00\x18" +
-                 bytes(random.randint(0,255) for _ in range(24)))
-        ep = (_eth(dm,host.mac,vlan)/_ip(server_ip,host.ip,128)/
-              TCP(sport=993,dport=sp,flags="PA",seq=ss,ack=sc,window=_tcp_window(64))/Raw(load=exist))
-        ep.time = kp.time + jit(0.020); pkts.append(ep); ss += len(exist)
-
-    _tcp_fin(pkts, host.ip, server_ip, sp, 993, sc, ss, t+dur, host, dm, vlan)
+    for _ in range(n_idles):
+        conv.idle(idle_interval)
+        conv.c(_wire.tls_app(random.randint(10, 30), tls13), gap=0)
+        conv.s(_wire.tls_app(random.randint(8, 24), tls13))
+    conv.close(gap=random.uniform(1.0, 5.0))
 
 
 # ── TCP keepalive probes ────────────────────────────────────────────────────────
@@ -1623,67 +1572,18 @@ def gen_ipp_print(pkts: list, host: Host, printer_ip: str, off: float,
 
 def gen_http2(pkts: list, host: Host, server_ip: str, sni: str, off: float,
               gw_mac: str = "", vlan: int = 0, n_streams: int = 3):
-    """HTTP/2 session over TLS: SETTINGS frame + multiplexed HEADERS+DATA frames.
-
-    Simulates h2 binary framing as opaque TLS application data (realistic for
-    encrypted h2 — the framing is visible in the TLS record sizes/patterns).
-    """
-    sp  = random.randint(49152, 65535)
-    t   = off
-    dm  = gw_mac or "ff:ff:ff:ff:ff:ff"
-    sc, ss, _wc, _ws = _tcp_hs(pkts, host.ip, server_ip, sp, 443, t, host, dm, vlan)
-
-    # Client Preface: "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + SETTINGS frame
-    preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
-    # SETTINGS frame: type=0x4, flags=0, stream_id=0, len=18 (3 settings × 6 bytes)
-    settings = (b"\x00\x00\x12\x04\x00\x00\x00\x00\x00"
-                b"\x00\x01\x00\x00\x10\x00"  # HEADER_TABLE_SIZE = 4096
-                b"\x00\x04\x00\x00\xff\xff"  # INITIAL_WINDOW_SIZE = 65535
-                b"\x00\x03\x00\x00\x00\x64") # MAX_CONCURRENT_STREAMS = 100
-    # Wrap in TLS Application Data record
-    h2_preface = (b"\x17\x03\x03" +
-                  min(len(preface + settings), 65535).to_bytes(2,"big") +
-                  preface + settings)
-    cp = (_eth(host.mac,dm,vlan)/_ip(host.ip,server_ip,host.os_ttl)/
-          TCP(sport=sp,dport=443,flags="PA",seq=sc,ack=ss,window=_tcp_window(128))/Raw(load=h2_preface))
-    cp.time = t+0.05; pkts.append(cp); sc += len(h2_preface)
-
-    # Server SETTINGS + SETTINGS ACK
-    srv_settings = b"\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x01"
-    srv_ack      = b"\x00\x00\x00\x04\x01\x00\x00\x00\x00"  # SETTINGS ACK
-    srv_resp = (b"\x17\x03\x03" +
-                min(len(srv_settings + srv_ack), 65535).to_bytes(2,"big") +
-                srv_settings + srv_ack)
-    sp_pkt = (_eth(dm,host.mac,vlan)/_ip(server_ip,host.ip,64)/
-              TCP(sport=443,dport=sp,flags="PA",seq=ss,ack=sc,window=_tcp_window(64))/Raw(load=srv_resp))
-    sp_pkt.time = t+jit(0.08); pkts.append(sp_pkt); ss += len(srv_resp)
-
-    # Multiplexed HEADERS + DATA frames for each stream
+    """HTTPS with ALPN h2: TLS handshake, then encrypted HTTP/2 preface, SETTINGS and
+    n_streams multiplexed request/response exchanges."""
+    dm = gw_mac or "ff:ff:ff:ff:ff:ff"
+    conv = _tls_session(pkts, host, server_ip, sni, off, dm, vlan, alpn=["h2", "http/1.1"],
+                        server_alpn="h2", up=0, down=0, close=False)
+    tls13 = conv.tls13
+    conv.c(_wire.tls_app(24 + 9 + 18 + 13, tls13))          # preface, SETTINGS, WINDOW_UPDATE
+    conv.s(_wire.tls_app(9 + 18 + 9, tls13))
     for i in range(n_streams):
-        stream_id = (i + 1) * 2 - 1   # odd stream IDs for client-initiated
-        cur_t = t + 0.1 + i * jit(0.050)
-
-        # HEADERS frame
-        hdr_payload = bytes(random.randint(0,255) for _ in range(random.randint(30,80)))
-        hdr_frame = (bytes([0, 0, len(hdr_payload), 0x01, 0x04]) +
-                     stream_id.to_bytes(4, "big") + hdr_payload)
-        h2_req = b"\x17\x03\x03" + len(hdr_frame).to_bytes(2,"big") + hdr_frame
-        rp = (_eth(host.mac,dm,vlan)/_ip(host.ip,server_ip,host.os_ttl)/
-              TCP(sport=sp,dport=443,flags="PA",seq=sc,ack=ss,window=_tcp_window(128))/Raw(load=h2_req))
-        rp.time = cur_t; pkts.append(rp); sc += len(h2_req)
-
-        # Server HEADERS + DATA response
-        resp_data  = bytes(random.randint(0,255) for _ in range(random.randint(100,800)))
-        n_rd = min(len(resp_data), 16000)
-        resp_hdr_frame  = bytes([0, 0, 20, 0x01, 0x04]) + stream_id.to_bytes(4,"big") + bytes(20)
-        resp_data_frame = (bytes([(n_rd >> 16)&0xFF, (n_rd >> 8)&0xFF, n_rd&0xFF, 0x00, 0x01]) +
-                           stream_id.to_bytes(4,"big") + resp_data[:n_rd])
-        full_h2 = resp_hdr_frame + resp_data_frame
-        h2_resp = b"\x17\x03\x03" + min(len(full_h2),16383).to_bytes(2,"big") + full_h2[:16383]
-        rr = (_eth(dm,host.mac,vlan)/_ip(server_ip,host.ip,64)/
-              TCP(sport=443,dport=sp,flags="PA",seq=ss,ack=sc,window=_tcp_window(64))/Raw(load=h2_resp))
-        rr.time = cur_t + jit(0.120); pkts.append(rr); ss += len(h2_resp)
-    _tcp_fin(pkts, host.ip, server_ip, sp, 443, sc, ss, t+0.5+n_streams*0.1, host, dm, vlan)
+        conv.c(_wire.tls_app(random.randint(40, 120), tls13), gap=random.uniform(0.005, 0.06))
+        conv.s(_wire.tls_app(random.randint(120, 820), tls13))
+    conv.close(gap=random.uniform(0.2, 2.0))
 
 
 # ── TLS session resumption ─────────────────────────────────────────────────────
@@ -1691,81 +1591,20 @@ _tls_session_tickets: dict = {}  # (host_ip, server_ip) -> (ticket_bytes, expiry
 
 def gen_tls_resumed(pkts: list, host: Host, server_ip: str, sni: str, off: float,
                     gw_mac: str = "", vlan: int = 0):
-    """TLS 1.3 session resumption via Pre-Shared Key (0-RTT or 1-RTT PSK).
+    """TLS 1.3 session resumption with a pre-shared key (sometimes 0-RTT early data).
 
     If a session ticket exists for this host→server pair, use it.
-    Otherwise fall back to a full handshake and store the ticket.
-    """
+    Otherwise do a full handshake; the server's NewSessionTicket is remembered."""
     key = (host.ip, server_ip)
-    now = off
     ticket_data = _tls_session_tickets.get(key)
-    is_resumption = (ticket_data is not None and ticket_data[1] > now)
-
+    is_resumption = ticket_data is not None and ticket_data[1] > off
+    dm = gw_mac or "ff:ff:ff:ff:ff:ff"
     if not is_resumption:
-        # Full handshake — call existing gen_tls, then record ticket
-        gen_tls(pkts, host, server_ip, sni, off, gw_mac, vlan)
-        # Simulate server issuing a session ticket (NewSessionTicket)
-        ticket = bytes(random.randint(0,255) for _ in range(250))
-        _tls_session_tickets[key] = (ticket, now + random.randint(3600, 86400))
+        _tls_session(pkts, host, server_ip, sni, off, dm, vlan, version=13,
+                     up=random.randint(300, 1400), down=random.randint(500, 4096))
         return
-
-    # Resumed handshake: ClientHello with pre_shared_key extension (abbreviated)
-    sp  = random.randint(49152, 65535)
-    t   = off
-    dm  = gw_mac or "ff:ff:ff:ff:ff:ff"
-    sc, ss, _wc, _ws = _tcp_hs(pkts, host.ip, server_ip, sp, 443, t, host, dm, vlan)
-
-    ticket = ticket_data[0]
-    sni_b  = sni.encode()
-    # PSK extension type 0x0029
-    psk_ext = (b"\x00\x29" +
-               (len(ticket) + 6).to_bytes(2, "big") +
-               len(ticket).to_bytes(2, "big") + ticket +
-               b"\x00\x00\x00\x00")   # obfuscated_ticket_age
-    sni_ext = (b"\x00\x00" +
-               (len(sni_b)+5).to_bytes(2,"big") +
-               (len(sni_b)+3).to_bytes(2,"big") +
-               b"\x00" +
-               len(sni_b).to_bytes(2,"big") + sni_b)
-    rand32  = bytes(random.randint(0,255) for _ in range(32))
-    ch_inner = (b"\x01\x00\x01\x00\x03\x03" + rand32 +
-                b"\x20" + rand32 +
-                b"\x00\x06\x13\x01\x13\x02\x13\x03" +
-                b"\x01\x00" + sni_ext + psk_ext)
-    ch = b"\x16\x03\x01" + len(ch_inner).to_bytes(2,"big") + ch_inner
-    cp = (_eth(host.mac,dm,vlan)/_ip(host.ip,server_ip,host.os_ttl)/
-          TCP(sport=sp,dport=443,flags="PA",seq=sc,ack=ss,window=_tcp_window(128))/Raw(load=ch))
-    cp.time = t+0.05; pkts.append(cp); sc += len(ch)
-
-    # Server: short ServerHello + CCS + encrypted data (no Certificate, no ServerHelloDone)
-    # This is the distinguishing feature of a TLS resumption
-    rand32s = bytes(random.randint(0,255) for _ in range(32))
-    sh_inner = (b"\x02\x00\x00\x39\x03\x03" + rand32s +
-                b"\x00\x13\x01\x00\x00\x2b\x00\x2b\x00\x02\x03\x04"
-                b"\x00\x29\x00\x02" + min(len(ticket),255).to_bytes(2,"big") + ticket[:4])
-    sh = b"\x16\x03\x03" + len(sh_inner).to_bytes(2,"big") + sh_inner
-    ccs = b"\x14\x03\x03\x00\x01\x01"
-    app = b"\x17\x03\x03" + bytes([0, 32]) + bytes(random.randint(0,255) for _ in range(32))
-    srv = sh + ccs + app
-    sp_pkt = (_eth(dm,host.mac,vlan)/_ip(server_ip,host.ip,64)/
-              TCP(sport=443,dport=sp,flags="PA",seq=ss,ack=sc,window=_tcp_window(64))/Raw(load=srv))
-    sp_pkt.time = t+jit(0.040); pkts.append(sp_pkt); ss += len(srv)
-
-    # 0-RTT Early Data (client sends request before server response completes)
-    early_size = random.randint(200,800)
-    early = (b"\x17\x03\x03" +
-             early_size.to_bytes(2,"big") +
-             bytes(random.randint(0,255) for _ in range(early_size)))
-    ep = (_eth(host.mac,dm,vlan)/_ip(host.ip,server_ip,host.os_ttl)/
-          TCP(sport=sp,dport=443,flags="PA",seq=sc,ack=ss,window=_tcp_window(128))/Raw(load=early))
-    ep.time = t + 0.055; pkts.append(ep); sc += len(early)   # overlaps server response
-
-    resp_size = random.randint(500,4000)
-    resp = b"\x17\x03\x03" + min(resp_size,255).to_bytes(2,"big") + bytes(random.randint(0,255) for _ in range(min(resp_size,255)))
-    rd = (_eth(dm,host.mac,vlan)/_ip(server_ip,host.ip,64)/
-          TCP(sport=443,dport=sp,flags="PA",seq=ss,ack=sc,window=_tcp_window(64))/Raw(load=resp))
-    rd.time = t+jit(0.080); pkts.append(rd); ss += len(resp)
-    _tcp_fin(pkts, host.ip, server_ip, sp, 443, sc, ss, t+0.3, host, dm, vlan)
+    _tls_session(pkts, host, server_ip, sni, off, dm, vlan, resume=ticket_data[0],
+                 up=random.randint(200, 800), down=random.randint(500, 4000))
 
 
 # ── MALICIOUS generators ───────────────────────────────────────────────────────
@@ -1838,22 +1677,20 @@ def gen_rdp_brute(pkts: list, attacker: Host, target_ip: str, off: float,
 
 def gen_eternalblue(pkts: list, attacker: Host, target_ip: str, off: float,
                     gw_mac: str = "", vlan: int = 0) -> List[object]:
-    sp = random.randint(49152,65535); t = off; dm = gw_mac or "ff:ff:ff:ff:ff:ff"; tagged = []
-    sc, ss, _wc, _ws = _tcp_hs(pkts, attacker.ip, target_ip, sp, 445, t, attacker, dm, vlan)
+    dm = gw_mac or "ff:ff:ff:ff:ff:ff"; tagged = []
+    conv = _wire.TcpConv(_g(), pkts, attacker, target_ip, 445, off, dm, vlan, tagged=tagged)
     smb1 = (b"\x00\x00\x00\x54\xffSMB\x72\x00\x00\x00\x00\x18\x01\x28\x00" +
             bytes(8) + bytes(6) + b"\xff\xfe\x00\x00\x00\x00\x00\x00" +
             b"\x00\x31\x00\x02NT LM 0.12\x00\x02SMB 2.002\x00\x02SMB 2.???\x00")
-    np = _eth(attacker.mac,dm,vlan)/_ip(attacker.ip,target_ip,attacker.os_ttl)/TCP(sport=sp,dport=445,flags="PA",seq=sc,ack=ss,window=_tcp_window(128))/Raw(load=smb1)
-    np.time = t+.05; pkts.append(np); tagged.append(np); sc += len(smb1)
-    fid = random.randint(0x4000,0xffff)
+    conv.c(smb1, gap=0.01)
+    fid = random.randint(0x4000, 0xffff)
     exploit = (b"\x00\x00\x04\xff\xffSMB\x25\x00\x00\x00\x00\x18\x07\xc0\x00" +
-               bytes(12) + struct.pack("<H",fid) + bytes(8) +
+               bytes(12) + struct.pack("<H", fid) + bytes(8) +
                b"\x00\x26\x00" + bytes(3) + b"\x4a\x00" + bytes(2) + bytes(4) +
-               b"\x4a\x00\x14\x00\x01\x00" + b"\x41"*0x200)
-    ep = _eth(attacker.mac,dm,vlan)/_ip(attacker.ip,target_ip,attacker.os_ttl)/TCP(sport=sp,dport=445,flags="PA",seq=sc,ack=ss,window=_tcp_window(128))/Raw(load=exploit)
-    ep.time = t+jit(.08); pkts.append(ep); tagged.append(ep); sc += len(exploit)
-    rst = _eth(dm,attacker.mac,vlan)/_ip(target_ip,attacker.ip)/TCP(sport=445,dport=sp,flags="R",seq=ss,ack=sc)
-    rst.time = ep.time+jit(.01); pkts.append(rst); tagged.append(rst)
+               b"\x4a\x00\x14\x00\x01\x00" + b"\x41" * 0x200)
+    conv.c(exploit, gap=random.uniform(0.02, 0.06))
+    conv.rst(client=False)
+    tagged.append(pkts[-1])
     return tagged
 
 def gen_dns_tunnel(pkts: list, attacker: Host, off: float,
@@ -1904,110 +1741,149 @@ def gen_http_c2(pkts: list, attacker: Host, c2_ip: str, off: float,
 
 def gen_pth(pkts: list, attacker: Host, target_ip: str, off: float,
             gw_mac: str = "", vlan: int = 0) -> List[object]:
-    sp = random.randint(49152,65535); t = off; dm = gw_mac or "ff:ff:ff:ff:ff:ff"; tagged = []
-    sc, ss, _wc, _ws = _tcp_hs(pkts, attacker.ip, target_ip, sp, 445, t, attacker, dm, vlan)
-    nt_hash = bytes(random.randint(0,255) for _ in range(16))
-    lm_resp = bytes(24)
-    uname   = random.choice(["administrator","svc_backup","svc_sql","jsmith"]).encode("utf-16-le")
-    wks     = b"A\x00T\x00T\x00A\x00C\x00K\x00E\x00R\x00"
-    ntlm_auth = (b"\x4e\x54\x4c\x4d\x53\x53\x50\x00\x03\x00\x00\x00" +
-                 struct.pack("<HHI",24,24,0x48) + struct.pack("<HHI",24,24,0x60) +
-                 struct.pack("<HHI",len(uname),len(uname),0x78) +
-                 struct.pack("<HHI",len(wks),len(wks),0x78+len(uname)) +
-                 struct.pack("<HHI",0,0,0) + b"\xa0\x08\x82\x05" +
-                 lm_resp + nt_hash + uname + wks)
-    smb2_auth = (bytes(4) + b"\xfeSMB" + bytes(8) + b"\x00\x00\x00\x00\x01\x00\x01\x00" +
-                 bytes(20) + b"\x19\x00\x01\x00\x01\x00\x7f\x00\x00\x00\x00\x00\x00\x00\x58\x00" +
-                 struct.pack("<H",len(ntlm_auth)) + bytes(8) + ntlm_auth)
-    ap = _eth(attacker.mac,dm,vlan)/_ip(attacker.ip,target_ip,attacker.os_ttl)/TCP(sport=sp,dport=445,flags="PA",seq=sc,ack=ss,window=_tcp_window(128))/Raw(load=smb2_auth)
-    ap.time = t+.05; pkts.append(ap); tagged.append(ap); sc += len(smb2_auth)
-    logon = bytes(4) + b"\xfeSMB" + bytes(8) + b"\x00\x00\x00\x00" + bytes(50)
-    lr = _eth(dm,attacker.mac,vlan)/_ip(target_ip,attacker.ip)/TCP(sport=445,dport=sp,flags="PA",seq=ss,ack=sc,window=_tcp_window(64))/Raw(load=logon)
-    lr.time = t+jit(.025); pkts.append(lr); tagged.append(lr); ss += len(logon)
-    _tcp_fin(pkts,attacker.ip,target_ip,sp,445,sc,ss,t+.3,attacker,dm,vlan)
+    """Pass-the-hash over SMB2: NTLMSSP NEGOTIATE/CHALLENGE/AUTHENTICATE (NTLMv2 response,
+    null LM response) in SPNEGO, then a tree connect to ADMIN$."""
+    dm = gw_mac or "ff:ff:ff:ff:ff:ff"; tagged = []
+    target = _name_of(target_ip) or target_ip
+    conv, smb = _smb_open(pkts, attacker, target_ip, target_ip, off, dm, vlan, tagged)
+    neg = _wire.spnego_init([_wire.OID_NTLMSSP], _wire.ntlm_negotiate())
+    conv.c(smb.session_setup_req(neg), gap=random.uniform(0.0005, 0.003))
+    smb.session = _smb_session_id()
+    chal = _wire.ntlm_challenge(NETBIOS_DOM, target, DOMAIN, conv.t)
+    conv.s(smb.session_setup_resp(_wire.spnego_resp(1, _wire.OID_NTLMSSP, chal),
+                                  _wire.STATUS_MORE_PROCESSING))
+    info = _wire.ntlm_target_info(NETBIOS_DOM, target, DOMAIN, conv.t)
+    wks = attacker.hostname.split(".")[0].upper()
+    auth = _wire.ntlm_authenticate(attacker.username, NETBIOS_DOM, wks, info, conv.t,
+                                   f"cifs/{target_ip}")
+    conv.c(smb.session_setup_req(_wire.spnego_resp(token=auth, mic=b"\x01\x00\x00\x00" + _wire.rand_bytes(12))),
+           gap=random.uniform(0.0005, 0.003))
+    smb.signed = True
+    conv.s(smb.session_setup_resp(_wire.spnego_resp(0)))
+    _smb_tree(conv, smb, f"\\\\{target_ip}\\ADMIN$", pipe=False)
+    conv.c(smb.tree_disconnect_req(), gap=random.uniform(0.05, 0.2))
+    conv.s(smb.tree_disconnect_resp())
+    conv.close(gap=random.uniform(0.01, 0.1))
     return tagged
 
 def gen_kerberoast(pkts: list, attacker: Host, off: float,
                    topo: dict, vlan: int = 0) -> List[object]:
-    t  = off; dc = topo["dc_ip"]; dc_mac = topo["dc_mac"]; tagged = []
+    """TGS-REQs for six service accounts asking only for RC4-HMAC (etype 23), as Rubeus
+    and Impacket's GetUserSPNs do; the DC answers each with an RC4 service ticket."""
+    t = off; dc = topo["dc_ip"]; dc_mac = topo["dc_mac"]; tagged = []
     spns = [
         f"MSSQLSvc/sql01.{DOMAIN}:1433", f"HTTP/web01.{DOMAIN}",
         f"CIFS/filesvr.{DOMAIN}", f"HOST/dc01.{DOMAIN}",
         f"TERMSRV/rdp01.{DOMAIN}", f"SMTP/mail01.{DOMAIN}",
     ]
-    for i,spn in enumerate(spns):
-        sp  = random.randint(49152,65535)
-        cur = t + i*jit(.5)
-        tgs_req = (b"\x6c\x82\x01\x00\x30\x82\x00\xfc" +
-                   b"\xa1\x03\x02\x01\x05\xa2\x03\x02\x01\x0c" +
-                   b"\xa3\x0c\x30\x0a\xa1\x04\x02\x02\x00\x80\xa2\x02\x04\x00" +
-                   spn.encode() + bytes(50))
-        rq = _eth(attacker.mac,dc_mac,vlan)/_ip(attacker.ip,dc,attacker.os_ttl)/UDP(sport=sp,dport=88)/Raw(load=tgs_req)
-        rq.time = cur; pkts.append(rq); tagged.append(rq)
-        tgs_rep = (b"\x6d\x82\x05\x00\x30\x82\x04\xfc" +
-                   b"\xa0\x03\x02\x01\x05\xa1\x03\x02\x01\x0d" +
-                   b"\xa4\x09\x30\x07\xa0\x03\x02\x01\x17" +
-                   bytes(random.randint(0,255) for _ in range(300)))
-        rp = _eth(dc_mac,attacker.mac,vlan)/_ip(dc,attacker.ip)/UDP(sport=88,dport=sp)/Raw(load=tgs_rep)
-        rp.time = cur+jit(.01); pkts.append(rp); tagged.append(rp)
+    tgt = _krb_tgts.get(attacker.ip) or _wire.krb_ticket(REALM, ("krbtgt", REALM), _wire.KRB_AES256, 2, 900)
+    for i, spn in enumerate(spns):
+        cur = t + i * jit(.5)
+        sname = tuple(spn.split("/", 1))
+        req = _wire.krb_tgs_req(tgt, REALM, sname, random.getrandbits(31), etypes=[_wire.KRB_RC4],
+                                options=0x40810010)
+        rep = _wire.krb_tgs_rep(attacker.username, REALM, sname, _wire.KRB_RC4,
+                                ticket_len=random.randint(860, 980), kvno=2)
+        _wire.udp_exchange(_g(), pkts, attacker, dc, dc_mac, 88, cur,
+                           [(True, req, 0.0), (False, rep, jit(.004))], vlan, tagged=tagged)
     return tagged
 
 def gen_mimikatz(pkts: list, attacker: Host, target_ip: str, off: float,
                  gw_mac: str = "", vlan: int = 0) -> List[object]:
-    sp = random.randint(49152,65535); t = off; dm = gw_mac or "ff:ff:ff:ff:ff:ff"; tagged = []
-    sc, ss, _wc, _ws = _tcp_hs(pkts, attacker.ip, target_ip, sp, 445, t, attacker, dm, vlan)
-    pipe = "\\PIPE\\lsarpc".encode("utf-16-le") + b"\x00\x00"   # SMB2 names are UTF-16LE
-    ioctl = (bytes(4) + b"\xfeSMB" + bytes(8) + b"\x00\x00\x00\x00\x0b\x00\x01\x00" +
-             bytes(20) + b"\x39\x00" + bytes(2) + b"\xb0\x00\x1f\x00" +
-             b"\xff\xff\xff\xff\xff\xff\xff\xff\x78\x00" +
-             struct.pack("<H",len(pipe)) + bytes(4) + b"\x00\x00\x10\x00" + pipe)
-    ip_pkt = _eth(attacker.mac,dm,vlan)/_ip(attacker.ip,target_ip,attacker.os_ttl)/TCP(sport=sp,dport=445,flags="PA",seq=sc,ack=ss,window=_tcp_window(128))/Raw(load=ioctl)
-    ip_pkt.time = t+.05; pkts.append(ip_pkt); tagged.append(ip_pkt); sc += len(ioctl)
-    dump = (bytes(4) + b"\xfeSMB" + bytes(8) + b"\x00\x00\x00\x00\x11\x00" +
-            bytes(random.randint(0,255) for _ in range(1440)))
-    dp = _eth(dm,attacker.mac,vlan)/_ip(target_ip,attacker.ip)/TCP(sport=445,dport=sp,flags="PA",seq=ss,ack=sc,window=_tcp_window(64))/Raw(load=dump)
-    dp.time = t+jit(.15); pkts.append(dp); tagged.append(dp); ss += len(dump)
-    _tcp_fin(pkts,attacker.ip,target_ip,sp,445,sc,ss,t+.5,attacker,dm,vlan)
+    """Remote LSA policy access over the lsarpc pipe: SMB2 CREATE lsarpc, DCE/RPC bind,
+    LsarOpenPolicy2 and a large LsarEnumerateAccounts response through FSCTL_PIPE_TRANSCEIVE."""
+    dm = gw_mac or "ff:ff:ff:ff:ff:ff"; tagged = []
+    server = _name_of(target_ip) or f"dc01.{DOMAIN}"
+    conv, smb = _smb_open(pkts, attacker, target_ip, server, off, dm, vlan, tagged)
+    _smb_auth_kerberos(conv, smb, attacker, server)
+    _smb_tree(conv, smb, f"\\\\{server}\\IPC$", pipe=True)
+    fid = _smb_pipe_bind(conv, smb, "lsarpc", _wire.LSARPC_UUID, 0, "\\PIPE\\lsass")
+    short = server.split(".")[0].upper()
+    req = _wire.Ndr().ptr().wstr("\\\\" + short)
+    req.u32(24).ptr(False).ptr(False).u32(0).ptr(False).ptr().u32(12).u16(2).raw(b"\x01\x00")
+    req.u32(0x02000000)
+    handle = _wire.rand_bytes(4) + _wire.rand_bytes(16)
+    _smb_rpc_call(conv, smb, fid, 44, req.bytes(), bytes(4) + handle[4:] + bytes(4), call_id=2)
+    # LsarEnumerateAccounts: every account that holds a privilege (a large response)
+    dom_sid = [21, random.randint(1_000_000_000, 4_000_000_000), random.randint(1_000_000_000, 4_000_000_000),
+               random.randint(1_000_000_000, 4_000_000_000)]
+    sids = [(1, [0]), (5, [6]), (5, [9]), (5, [11]), (5, [19]), (5, [20]), (5, [32, 544]), (5, [32, 545]),
+            (5, [32, 548]), (5, [32, 549]), (5, [32, 550]), (5, [32, 551]), (5, [32, 554]), (5, [32, 555]),
+            (5, [32, 559]), (5, [32, 568]), (5, [80, 0]), (5, [90, 0]),
+            (5, [80, 956008885, 3418522649, 1831038044, 1853292631, 2271478464])]
+    sids += [(5, dom_sid + [r]) for r in [500, 512, 516, 519, 553] + sorted(random.sample(range(1103, 1400), 21))]
+    q = _wire.Ndr().raw(bytes(4) + handle[4:]).u32(0).u32(8192)
+    rsp = _wire.Ndr().u32(len(sids)).u32(len(sids)).ptr().u32(len(sids))
+    for _ in sids:
+        rsp.ptr()
+    for auth, subs in sids:
+        rsp.sid(auth, subs)
+    rsp.u32(0)
+    _smb_rpc_call(conv, smb, fid, 11, q.bytes(), rsp.bytes(), call_id=3)
+    _smb_rpc_call(conv, smb, fid, 0, bytes(4) + handle[4:], bytes(20) + bytes(4), call_id=4)
+    conv.c(smb.close_req(fid), gap=random.uniform(0.001, 0.01))
+    conv.s(smb.close_resp())
+    conv.close(gap=random.uniform(0.05, 0.3))
     return tagged
 
 def gen_psexec(pkts: list, attacker: Host, target_ip: str, off: float,
                gw_mac: str = "", vlan: int = 0) -> List[object]:
-    sp = random.randint(49152,65535); t = off; dm = gw_mac or "ff:ff:ff:ff:ff:ff"; tagged = []
-    sc, ss, _wc, _ws = _tcp_hs(pkts, attacker.ip, target_ip, sp, 445, t, attacker, dm, vlan)
-    bin_data = bytes(random.randint(0,255) for _ in range(1024))
-    smb_write = (bytes(4) + b"\xfeSMB" + bytes(8) + b"\x00\x00\x00\x00\x09\x00\x01\x00" +
-                 bytes(20) + b"\x31\x00" + struct.pack("<H",1024) + bytes(8) +
-                 b"\xff\xff\xff\xff\xff\xff\xff\xff" + bytes(4) + b"\x70\x00" +
-                 struct.pack("<H",1024) + bytes(4) + bin_data)
-    wp = _eth(attacker.mac,dm,vlan)/_ip(attacker.ip,target_ip,attacker.os_ttl)/TCP(sport=sp,dport=445,flags="PA",seq=sc,ack=ss,window=_tcp_window(128))/Raw(load=smb_write)
-    wp.time = t+.05; pkts.append(wp); tagged.append(wp); sc += len(smb_write)
-    dcerpc = (b"\x05\x00\x0b\x03\x10\x00\x00\x00\xd0\x16\x00\x00\x00\x00\x10\x00\x00\x00\x10\x00\x00\x00\x01\x00\x00\x00\x00\x00" +
-              b"\x81\xbb\x7a\x36\x44\x98\xf1\x35\xad\x32\x98\xf0\x38\x00\x10\x03\x02\x00\x00\x00" +
-              b"\x04\x5d\x88\x8a\xeb\x1c\xc9\x11\x9f\xe8\x08\x00\x2b\x10\x48\x60\x02\x00\x00\x00")
-    bp = _eth(attacker.mac,dm,vlan)/_ip(attacker.ip,target_ip,attacker.os_ttl)/TCP(sport=sp,dport=445,flags="PA",seq=sc,ack=ss,window=_tcp_window(128))/Raw(load=dcerpc)
-    bp.time = t+.10; pkts.append(bp); tagged.append(bp); sc += len(dcerpc)
-    ack = _eth(dm,attacker.mac,vlan)/_ip(target_ip,attacker.ip)/TCP(sport=445,dport=sp,flags="A",seq=ss,ack=sc)
-    ack.time = t+jit(.05); pkts.append(ack)
-    _tcp_fin(pkts,attacker.ip,target_ip,sp,445,sc,ss,t+1.0,attacker,dm,vlan)
+    """PsExec: write PSEXESVC.exe to ADMIN$, then over the svcctl pipe OpenSCManagerW,
+    CreateServiceW, StartServiceW and CloseServiceHandle."""
+    dm = gw_mac or "ff:ff:ff:ff:ff:ff"; tagged = []
+    server = _name_of(target_ip) or f"dc01.{DOMAIN}"
+    short = server.split(".")[0].upper()
+    conv, smb = _smb_open(pkts, attacker, target_ip, server, off, dm, vlan, tagged)
+    _smb_auth_kerberos(conv, smb, attacker, server)
+    _smb_tree(conv, smb, f"\\\\{server}\\ADMIN$", pipe=False)
+    admin_tree = smb.tree
+    conv.c(smb.create_req("PSEXESVC.exe", access=0x0012019F, disposition=5, options=0x44))
+    resp, fid = smb.create_resp(conv.t, created=True)
+    conv.s(resp)
+    binary = _fake_pe(random.randint(9000, 15000))
+    conv.c(smb.write_req(fid, binary), gap=random.uniform(0.001, 0.005))
+    conv.s(smb.write_resp(len(binary)))
+    conv.c(smb.close_req(fid), gap=random.uniform(0.001, 0.005))
+    conv.s(smb.close_resp())
+    _smb_tree(conv, smb, f"\\\\{server}\\IPC$", pipe=True)
+    pfid = _smb_pipe_bind(conv, smb, "svcctl", _wire.SVCCTL_UUID, 2, "\\PIPE\\ntsvcs")
+    scm = bytes(4) + _wire.rand_bytes(16)
+    svc = bytes(4) + _wire.rand_bytes(16)
+    req = _wire.Ndr().ptr().wstr("\\\\" + short).ptr().wstr("ServicesActive").u32(0x000F003F)
+    _smb_rpc_call(conv, smb, pfid, 15, req.bytes(), scm + bytes(4), call_id=2)
+    req = _wire.Ndr().raw(scm).wstr("PSEXESVC").ptr().wstr("PSEXESVC")
+    req.u32(0x000F01FF).u32(0x10).u32(3).u32(1).wstr("%SystemRoot%\\PSEXESVC.exe")
+    req.ptr(False).ptr(False).ptr(False).u32(0).ptr(False).ptr(False).u32(0)
+    _smb_rpc_call(conv, smb, pfid, 12, req.bytes(), bytes(4) + svc + bytes(4), call_id=3)
+    _smb_rpc_call(conv, smb, pfid, 19, svc + bytes(4) + bytes(4), bytes(4), call_id=4)
+    _smb_rpc_call(conv, smb, pfid, 0, svc, bytes(20) + bytes(4), call_id=5)
+    _smb_rpc_call(conv, smb, pfid, 0, scm, bytes(20) + bytes(4), call_id=6)
+    conv.c(smb.close_req(pfid), gap=random.uniform(0.001, 0.01))
+    conv.s(smb.close_resp())
+    conv.c(smb.tree_disconnect_req(), gap=random.uniform(0.01, 0.1))
+    conv.s(smb.tree_disconnect_resp())
+    smb.tree = admin_tree
+    conv.c(smb.tree_disconnect_req(), gap=random.uniform(0.001, 0.01))
+    conv.s(smb.tree_disconnect_resp())
+    conv.close(gap=random.uniform(0.2, 0.8))
     return tagged
 
 def gen_exfil_https(pkts: list, attacker: Host, c2_ip: str, off: float,
                     gw_mac: str = "", vlan: int = 0) -> List[object]:
-    t  = off; dm = gw_mac or "ff:ff:ff:ff:ff:ff"; tagged = []
+    """Five HTTPS uploads of about 14 kB each. The first does a full TLS 1.3 handshake;
+    the rest resume that session with its ticket, so the server sends little back."""
+    t = off; dm = gw_mac or "ff:ff:ff:ff:ff:ff"; tagged = []
+    prev = _tls_session_tickets.get((attacker.ip, c2_ip))
+    sni = prev[2] if prev and len(prev) > 2 else f"cdn-{_dns_label(6)}.net"
     for i in range(5):
-        sp    = random.randint(49152,65535)
-        cur_t = t + i*jit(30.0)
-        sc, ss, _wc, _ws = _tcp_hs(pkts, attacker.ip, c2_ip, sp, 443, cur_t, attacker, dm, vlan)
-        chunk_size = 1448
-        for j in range(10):
-            payload = (b"\x17\x03\x03" + struct.pack(">H",chunk_size) +
-                       bytes(random.randint(0,255) for _ in range(chunk_size)))
-            pkt = _eth(attacker.mac,dm,vlan)/_ip(attacker.ip,c2_ip,attacker.os_ttl)/TCP(sport=sp,dport=443,flags="PA",seq=sc,ack=ss,window=_tcp_window(128))/Raw(load=payload)
-            pkt.time = cur_t+j*.001; pkts.append(pkt); tagged.append(pkt); sc += len(payload)
-            if j%3==0:
-                ak = _eth(dm,attacker.mac,vlan)/_ip(c2_ip,attacker.ip)/TCP(sport=443,dport=sp,flags="A",seq=ss,ack=sc)
-                ak.time = pkt.time+.0005; pkts.append(ak)
-        _tcp_fin(pkts,attacker.ip,c2_ip,sp,443,sc,ss,cur_t+.12,attacker,dm,vlan)
+        cur_t = t + i * jit(30.0)
+        tk = _tls_session_tickets.get((attacker.ip, c2_ip))
+        conv = _tls_session(pkts, attacker, c2_ip, sni, cur_t, dm, vlan, version=13, kind="self",
+                            resume=tk[0] if tk and tk[1] > cur_t else None, up=0, down=0,
+                            close=False, tagged=tagged, tickets=1)
+        conv.c(_wire.tls_app(14400, True), gap=random.uniform(0.0005, 0.003))
+        conv.s(_wire.tls_app(random.randint(40, 90), True))
+        conv.close(gap=random.uniform(0.01, 0.1))
     return tagged
 
 # ── Scenario orchestrator ─────────────────────────────────────────────────────
@@ -2259,6 +2135,13 @@ def build_enterprise(
 
     rng = random.Random(seed)
     random.seed(seed)  # also seed global random for gen_* protocol functions
+    # Per-run state, so two builds with one seed in one process give the same capture
+    _wire.CERTS.reset()
+    _krb_tgts.clear()
+    _tls_session_tickets.clear()
+    _tcp_ts_counters.clear()
+    _ip_id_counters.clear()
+    _reset_dns_cache()
 
     # ── Topology ──────────────────────────────────────────────────────────────
     subnets, all_hosts, topo = build_topology(n_subnets, n_users, n_servers, seed)
@@ -2682,6 +2565,25 @@ def inject_retransmissions(labeled: list, rate: float = 0.002) -> list:
     n_retrans = max(1, int(len(candidates) * rate))
     chosen    = random.sample(candidates, min(n_retrans, len(candidates)))
 
+    # Windows the receivers advertised, so a duplicate ACK repeats the receiver's window
+    import bisect
+    win_by_dir = defaultdict(list)
+    if chosen:
+        for lp in labeled:
+            q = lp.pkt
+            if q.haslayer("TCP") and q.haslayer("IP") and not q["TCP"].flags & 0x02:
+                win_by_dir[(q["IP"].src, q["IP"].dst, q["TCP"].sport, q["TCP"].dport)].append(
+                    (float(q.time), int(q["TCP"].window)))
+        for v in win_by_dir.values():
+            v.sort()
+
+    def _recv_window(src, dst, sport, dport, t):
+        v = win_by_dir.get((src, dst, sport, dport))
+        if not v:
+            return 8192
+        i = bisect.bisect_right(v, (t, 1 << 20)) - 1
+        return v[max(i, 0)][1]
+
     injected = []
     for idx in chosen:
         orig = labeled[idx]
@@ -2699,11 +2601,15 @@ def inject_retransmissions(labeled: list, rate: float = 0.002) -> list:
         src_mac_approx = p[Ether].src if p.haslayer(Ether) else "ff:ff:ff:ff:ff:ff"
 
         for k in range(n_dups):
-            dup_ack = (Ether(src=dst_mac_approx, dst=src_mac_approx) /
+            # The receiver's own sequence number is what the segment acknowledged
+            l2 = Ether(src=dst_mac_approx, dst=src_mac_approx)
+            if p.haslayer(Dot1Q):
+                l2 = l2 / Dot1Q(vlan=p[Dot1Q].vlan)
+            dup_ack = (l2 /
                        IP(src=dst, dst=src, ttl=random.randint(55,128),
                           id=_next_ip_id(dst, 64)) /
                        TCP(sport=dport, dport=sport, flags="A",
-                           seq=random.randint(1000000,4000000000),
+                           seq=p["TCP"].ack, window=_recv_window(dst, src, dport, sport, t),
                            ack=ack_n))
             dup_ack.time = t + (k + 1) * random.uniform(0.001, 0.005)
             injected.append((idx, LabeledPacket(dup_ack, label="benign")))
@@ -2768,10 +2674,29 @@ def inject_delayed_acks(labeled: list, delay_fraction: float = 0.40) -> list:
     n_delay = int(len(ack_candidates) * delay_fraction)
     chosen  = set(random.sample(ack_candidates, min(n_delay, len(ack_candidates))))
 
+    # A delayed ACK never passes the sender's next segment on the same flow (a real stack
+    # would piggyback the ACK on that segment instead), so find each ACK's next sibling.
+    next_same_dir = {}
+    if chosen:
+        by_dir = defaultdict(list)
+        for i, lp in enumerate(labeled):
+            p = lp.pkt
+            if p.haslayer("TCP") and p.haslayer("IP"):
+                by_dir[(p["IP"].src, p["IP"].dst, p["TCP"].sport, p["TCP"].dport)].append(
+                    (float(p.time), i))
+        for entries in by_dir.values():
+            entries.sort()
+            for (t0, i0), (t1, _i1) in zip(entries, entries[1:]):
+                if i0 in chosen:
+                    next_same_dir[i0] = t1
+
     # Apply delays
     for i in chosen:
         lp  = labeled[i]
         delay = random.uniform(0.040, 0.200)   # 40–200ms
+        limit = next_same_dir.get(i)
+        if limit is not None:
+            delay = min(delay, max(0.0, (limit - float(lp.pkt.time)) * 0.9))
         lp.pkt.time = float(lp.pkt.time) + delay
 
     # Merge pass: find pairs of delayed ACKs on the same flow within 200ms
@@ -4587,29 +4512,33 @@ def gen_ldap_recon(pkts, attacker, off, topo, vlan=0):
 
 
 def gen_dcsync(pkts, attacker, dc_ip, off, gw_mac="", vlan=0):
-    """DCSync (DRSGetNCChanges) — dumps krbtgt hash for Golden Ticket."""
-    t=off; dm=gw_mac or "ff:ff:ff:ff:ff:ff"; tagged=[]
-    sp=random.randint(49152,65535)
-    sc,ss,_wc,_ws=_tcp_hs(pkts,attacker.ip,dc_ip,sp,445,t,attacker,dm,vlan)
-    # DRSUAPI e3514235-4b06-11d1-ab04-00c04fc2dcd2, encoded little-endian as on the wire
-    drsuapi_uuid=_uuid_bytes_le("e3514235-4b06-11d1-ab04-00c04fc2dcd2")
-    bind=(b"\x05\x00\x0b\x03\x10\x00\x00\x00\xd0\x16\x00\x00\x00\x00\x10\x00"
-          b"\x00\x00\x10\x00\x00\x00\x01\x00\x00\x00\x00\x00"+drsuapi_uuid+
-          b"\x04\x00\x00\x00\x04\x5d\x88\x8a\xeb\x1c\xc9\x11"
-          b"\x9f\xe8\x08\x00\x2b\x10\x48\x60\x02\x00\x00\x00")
-    bp=(_eth(attacker.mac,dm,vlan)/_ip(attacker.ip,dc_ip,attacker.os_ttl)/
-        TCP(sport=sp,dport=445,flags="PA",seq=sc,ack=ss,window=_tcp_window(attacker.os_ttl))/Raw(load=bind))
-    bp.time=t+.10; pkts.append(bp); tagged.append(bp); sc+=len(bind)
-    ncreq=(b"\x05\x00\x00\x03\x10\x00\x00\x00\x78\x00\x00\x00\x01\x00\x00\x00"
-           b"\x60\x00\x00\x00\x00\x00\x03\x00"+bytes(random.randint(0,255) for _ in range(80)))
-    nr=(_eth(attacker.mac,dm,vlan)/_ip(attacker.ip,dc_ip,attacker.os_ttl)/
-        TCP(sport=sp,dport=445,flags="PA",seq=sc,ack=ss,window=_tcp_window(attacker.os_ttl))/Raw(load=ncreq))
-    nr.time=t+.15; pkts.append(nr); tagged.append(nr); sc+=len(ncreq)
-    dump=bytes(random.randint(0,255) for _ in range(3800))
-    hr=(_eth(dm,attacker.mac,vlan)/_ip(dc_ip,attacker.ip,_external_ttl(128,2))/
-        TCP(sport=445,dport=sp,flags="PA",seq=ss,ack=sc,window=_tcp_window(64))/Raw(load=dump))
-    hr.time=t+jit(.250); pkts.append(hr); tagged.append(hr)
-    _tcp_fin(pkts,attacker.ip,dc_ip,sp,445,sc,ss+len(dump),t+1.2,attacker,dm,vlan)
+    """DCSync: endpoint mapper lookup for DRSUAPI on TCP 135, then a Kerberos-authenticated,
+    sealed DRSUAPI session (DRSBind, DRSGetNCChanges, DRSUnbind) on the dynamic port."""
+    dm = gw_mac or "ff:ff:ff:ff:ff:ff"; tagged = []
+    port = random.randint(49664, 49690)
+    epm = _wire.TcpConv(_g(), pkts, attacker, dc_ip, 135, off, dm, vlan, tagged=tagged)
+    epm.c(_wire.rpc_bind(_wire.EPM_UUID, 3, call_id=2, ndr64=False), gap=random.uniform(0.0005, 0.003))
+    epm.s(_wire.rpc_bind_ack("135", call_id=2, ndr64=False))
+    epm.c(_wire.rpc_request(3, _wire.epm_map_req(_wire.DRSUAPI_UUID, 4), call_id=2))
+    epm.s(_wire.rpc_response(_wire.epm_map_resp(_wire.DRSUAPI_UUID, 4, port, dc_ip), call_id=2))
+    epm.close(gap=random.uniform(0.001, 0.01))
+    guid = str(uuid.UUID(int=random.getrandbits(128)))
+    tkt = _wire.krb_ticket(REALM, ("E3514235-4B06-11D1-AB04-00C04FC2DCD2", f"{guid}/{DOMAIN}"),
+                           _wire.KRB_AES256, 7, 1050)
+    ap = _wire.gss_krb5(_wire.krb_ap_req(tkt, options=0x20000000), b"\x01\x00")
+    drs = _wire.TcpConv(_g(), pkts, attacker, dc_ip, port, epm.t + random.uniform(0.002, 0.02), dm,
+                        vlan, tagged=tagged)
+    drs.c(_wire.rpc_bind(_wire.DRSUAPI_UUID, 4, call_id=2, auth=ap), gap=random.uniform(0.0005, 0.003))
+    drs.s(_wire.rpc_bind_ack(str(port), call_id=2, auth=_wire.gss_krb5(_wire.krb_ap_rep(), b"\x02\x00")))
+    drs.c(_wire.rpc_request(0, _wire.rand_bytes(60), call_id=3, sealed=True))
+    drs.s(_wire.rpc_response(_wire.rand_bytes(172), call_id=3, sealed=True))
+    drs.c(_wire.rpc_request(3, _wire.rand_bytes(random.randint(180, 260)), call_id=4, sealed=True),
+          gap=random.uniform(0.002, 0.02))
+    drs.s(_wire.rpc_response(_wire.rand_bytes(random.randint(3600, 4100)), call_id=4, sealed=True),
+          gap=random.uniform(0.05, 0.25))
+    drs.c(_wire.rpc_request(1, _wire.rand_bytes(20), call_id=5, sealed=True))
+    drs.s(_wire.rpc_response(_wire.rand_bytes(24), call_id=5, sealed=True))
+    drs.close(gap=random.uniform(0.01, 0.2))
     return tagged
 
 
@@ -4654,22 +4583,13 @@ def gen_wmi_exec(pkts, attacker, target_ip, off, gw_mac="", vlan=0):
 
 
 def gen_mfa_fatigue(pkts, attacker, target_ip, off, gw_mac="", vlan=0):
-    """MFA push-bomb attack (LAPSUS$ signature)."""
-    t=off; dm=gw_mac or "ff:ff:ff:ff:ff:ff"; tagged=[]
-    for i in range(random.randint(8,15)):
-        cur=t+i*random.uniform(3.0,12.0); sp=random.randint(49152,65535)
-        sc,ss,_wc,_ws=_tcp_hs(pkts,attacker.ip,target_ip,sp,443,cur,attacker,dm,vlan)
-        sni=b"login.microsoftonline.com"
-        ch=_client_hello(sni)
-        rp=(_eth(attacker.mac,dm,vlan)/_ip(attacker.ip,target_ip,attacker.os_ttl)/
-            TCP(sport=sp,dport=443,flags="PA",seq=sc,ack=ss,window=_tcp_window(attacker.os_ttl))/Raw(load=ch))
-        rp.time=cur+.05; pkts.append(rp); tagged.append(rp); sc+=len(ch)
-        rs=random.randint(200,600)
-        sr=(_eth(dm,attacker.mac,vlan)/_ip(target_ip,attacker.ip,_external_ttl())/
-            TCP(sport=443,dport=sp,flags="PA",seq=ss,ack=sc,window=_tcp_window(64))/
-            Raw(load=b"\x17\x03\x03"+rs.to_bytes(2,"big")+_tls_app_data(rs)))
-        sr.time=cur+jit(.150); pkts.append(sr); tagged.append(sr); ss+=rs+5
-        _tcp_fin(pkts,attacker.ip,target_ip,sp,443,sc,ss,cur+.5,attacker,dm,vlan)
+    """MFA push-bomb attack (LAPSUS$ signature): repeated Azure AD sign-in sessions."""
+    t = off; dm = gw_mac or "ff:ff:ff:ff:ff:ff"; tagged = []
+    for i in range(random.randint(8, 15)):
+        cur = t + i * random.uniform(3.0, 12.0)
+        _tls_session(pkts, attacker, target_ip, "login.microsoftonline.com", cur, dm, vlan,
+                     version=13, up=random.randint(600, 1600), down=random.randint(200, 600),
+                     tagged=tagged)
     return tagged
 
 
@@ -4710,26 +4630,200 @@ def gen_slow_dns_c2(pkts, attacker, off, topo, vlan=0,
 
 def gen_c2_https_slow(pkts, attacker, c2_ip, off, gw_mac="", vlan=0,
                       interval_s=3600, jitter_pct=0.30, count=4, ua=""):
-    """Long-interval HTTPS C2 beacon (APT29/FIN7 patient variant)."""
-    t=off; dm=gw_mac or "ff:ff:ff:ff:ff:ff"; tagged=[]
-    ua=ua or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0"
+    """Long-interval HTTPS C2 beacon (APT29/FIN7 patient variant): TLS 1.2 to a server with
+    a self-signed certificate, a small check-in and a small tasking response."""
+    t = off; dm = gw_mac or "ff:ff:ff:ff:ff:ff"; tagged = []
+    sni = random.choice(["cdn-updates.azureedge.net", "telemetry.microsoft.com", "api.software-updates.io"])
     for i in range(count):
-        jit_s=random.uniform(-jitter_pct,jitter_pct)*interval_s
-        cur=t+i*interval_s+jit_s; sp=random.randint(49152,65535)
-        sc,ss,_wc,_ws=_tcp_hs(pkts,attacker.ip,c2_ip,sp,443,cur,attacker,dm,vlan)
-        sni=random.choice([b"cdn-updates.azureedge.net",b"telemetry.microsoft.com",b"api.software-updates.io"])
-        ch=_client_hello(sni)
-        rp=(_eth(attacker.mac,dm,vlan)/_ip(attacker.ip,c2_ip,attacker.os_ttl)/
-            TCP(sport=sp,dport=443,flags="PA",seq=sc,ack=ss,window=_tcp_window(attacker.os_ttl))/Raw(load=ch))
-        rp.time=cur+.05; pkts.append(rp); tagged.append(rp); sc+=len(ch)
-        rs=random.randint(180,520)
-        srv=(b"\x16\x03\x03"+bytes([0,52])+bytes(52)+b"\x14\x03\x03\x00\x01\x01"+
-             b"\x17\x03\x03"+rs.to_bytes(2,"big")+_tls_app_data(rs))
-        sr=(_eth(dm,attacker.mac,vlan)/_ip(c2_ip,attacker.ip,_external_ttl())/
-            TCP(sport=443,dport=sp,flags="PA",seq=ss,ack=sc,window=_tcp_window(64))/Raw(load=srv))
-        sr.time=cur+jit(.080); pkts.append(sr); tagged.append(sr)
-        _tcp_fin(pkts,attacker.ip,c2_ip,sp,443,sc,ss+len(srv),cur+.4,attacker,dm,vlan)
+        jit_s = random.uniform(-jitter_pct, jitter_pct) * interval_s
+        cur = t + i * interval_s + jit_s
+        _tls_session(pkts, attacker, c2_ip, sni, cur, dm, vlan, version=12, kind="self",
+                     up=random.randint(220, 480), down=random.randint(180, 520), tagged=tagged,
+                     alpn=["http/1.1"])
     return tagged
+
+
+# ── Shared builders for the Kerberos, SMB2 and TLS generators ────────────────
+
+_krb_tgts: dict = {}      # host ip -> TGT bytes from its last AS-REP
+_HOST_NAMES: dict = {}    # ip -> fqdn, filled by build_topology
+
+
+def _g():
+    return sys.modules[__name__]
+
+
+def _name_of(ip: str, topo: dict = None):
+    if topo and ip in (topo.get("names") or {}):
+        return topo["names"][ip]
+    if ip in _HOST_NAMES:
+        return _HOST_NAMES[ip]
+    if topo:
+        if ip == topo.get("dc_ip"):
+            return f"dc01.{DOMAIN}"
+        if ip == topo.get("file_svr_ip"):
+            return f"filesvr.{DOMAIN}"
+    return None
+
+
+def _is_internal(ip: str) -> bool:
+    try:
+        return ipaddress.ip_address(ip).is_private
+    except ValueError:
+        return False
+
+
+def _file_bytes(n: int, text: bool) -> bytes:
+    if not text:
+        return _entropy_bytes(n, 7.6)
+    words = (b"Set-Location Get-ChildItem Write-Host $env:USERNAME net use \\\\filesvr if exist "
+             b"goto :eof [General] Version=12 echo off rem copy /Y Path= Value Report Total Q4 "
+             b"Department Budget").split()
+    out = bytearray()
+    while len(out) < n:
+        out += b" ".join(random.choice(words) for _ in range(random.randint(3, 9))) + b"\r\n"
+    return bytes(out[:n])
+
+
+def _fake_pe(n: int) -> bytes:
+    """A structurally valid PE32+ executable of about n bytes (headers, three sections)."""
+    dos = (b"MZ\x90\x00\x03\x00\x00\x00\x04\x00\x00\x00\xff\xff\x00\x00\xb8" + bytes(7) + b"\x40"
+           + bytes(35) + struct.pack("<I", 0xF8))
+    stub = b"\x0e\x1f\xba\x0e\x00\xb4\x09\xcd\x21\xb8\x01\x4c\xcd\x21This program cannot be run in DOS mode.\r\r\n$"
+    head = dos + stub
+    head += bytes(0xF8 - len(head))
+    body = max(0x600, (n - 0x400) // 0x200 * 0x200)
+    sizes = [body // 0x200 * 0x200 * 6 // 10 // 0x200 * 0x200]
+    sizes.append((body - sizes[0]) // 2 // 0x200 * 0x200)
+    sizes.append(body - sizes[0] - sizes[1])
+    coff = b"PE\x00\x00" + struct.pack("<HHIIIHH", 0x8664, 3, random.randint(1_400_000_000, 1_700_000_000),
+                                       0, 0, 0xF0, 0x22)
+    rvas, raw, rva = [], 0x400, 0x1000
+    for sz in sizes:
+        rvas.append((rva, raw, sz))
+        rva += (sz + 0xFFF) // 0x1000 * 0x1000
+        raw += sz
+    opt = struct.pack("<HBBIIIII", 0x20B, 14, 0, sizes[0], sizes[1] + sizes[2], 0, 0x1000 + 0x40, 0x1000)
+    opt += struct.pack("<QIIHHHHHHIIIIHHQQQQII", 0x140000000, 0x1000, 0x200, 6, 0, 0, 0, 6, 0, 0, rva,
+                       0x400, 0, 3, 0x8160, 0x100000, 0x1000, 0x100000, 0x1000, 0, 16)
+    opt += bytes(16 * 8)
+    secs = b""
+    for name, (va, ptr, sz), ch in zip((b".text", b".rdata", b".data"), rvas,
+                                       (0x60000020, 0x40000040, 0xC0000040)):
+        secs += struct.pack("<8sIIIIIIHHI", name, sz, va, sz, ptr, 0, 0, 0, 0, ch)
+    hdr = head + coff + opt + secs
+    hdr += bytes(0x400 - len(hdr))
+    return hdr + _entropy_bytes(sizes[0], 6.2) + _entropy_bytes(sizes[1], 4.8) + _entropy_bytes(sizes[2], 3.5)
+
+
+def _smb_session_id() -> int:
+    return (random.randint(0x1000, 0x7FFF) << 32) | random.randint(0x10, 0xFFFF)
+
+
+def _smb_open(pkts, host, server_ip, server_name, t, dm, vlan, tagged=None):
+    conv = _wire.TcpConv(_g(), pkts, host, server_ip, 445, t, dm, vlan, tagged=tagged)
+    smb = _wire.Smb2(t)
+    conv.c(smb.negotiate_req(server_name), gap=random.uniform(0.0002, 0.002))
+    conv.s(smb.negotiate_resp(conv.t))
+    return conv, smb
+
+
+def _smb_auth_kerberos(conv, smb, host, server_name):
+    tkt = _wire.krb_ticket(REALM, ("cifs", server_name), _wire.KRB_AES256, random.choice([2, 3, 5]),
+                           random.randint(900, 1100))
+    ap = _wire.gss_krb5(_wire.krb_ap_req(tkt, options=0x20000000), b"\x01\x00")
+    tok = _wire.spnego_init([_wire.OID_MS_KRB5, _wire.OID_KRB5, _wire.OID_NEGOEX, _wire.OID_NTLMSSP], ap)
+    conv.c(smb.session_setup_req(tok), gap=random.uniform(0.0005, 0.004))
+    smb.session = _smb_session_id()
+    rep = _wire.gss_krb5(_wire.krb_ap_rep(), b"\x02\x00")
+    smb.signed = True
+    conv.s(smb.session_setup_resp(_wire.spnego_resp(0, _wire.OID_MS_KRB5, rep)))
+
+
+def _smb_tree(conv, smb, path, pipe):
+    conv.c(smb.tree_connect_req(path), gap=random.uniform(0.0003, 0.003))
+    conv.s(smb.tree_connect_resp(pipe))
+
+
+def _smb_pipe_bind(conv, smb, pipe, iface, ver, sec_addr):
+    conv.c(smb.create_req(pipe, access=0x0012019F, disposition=1, options=0x00400040, share=7, attrs=0))
+    resp, fid = smb.create_resp(conv.t, attrs=0)
+    conv.s(resp)
+    bind = _wire.rpc_bind(iface, ver, call_id=1)
+    conv.c(smb.write_req(fid, bind), gap=random.uniform(0.0002, 0.002))
+    conv.s(smb.write_resp(len(bind)))
+    ack = _wire.rpc_bind_ack(sec_addr, call_id=1)
+    conv.c(smb.read_req(fid, 1024), gap=random.uniform(0.0001, 0.001))
+    conv.s(smb.read_resp(ack))
+    return fid
+
+
+def _smb_rpc_call(conv, smb, fid, opnum, stub, resp_stub, call_id):
+    req = _wire.rpc_request(opnum, stub, call_id)
+    conv.c(smb.ioctl_req(fid, _wire.FSCTL_PIPE_TRANSCEIVE, req), gap=random.uniform(0.0005, 0.01))
+    conv.s(smb.ioctl_resp(fid, _wire.FSCTL_PIPE_TRANSCEIVE, _wire.rpc_response(resp_stub, call_id)))
+
+
+def _tls_session(pkts, host, server_ip, sni, t, dm, vlan, port=443, profile=None, version=None,
+                 kind=None, alpn=None, server_alpn=None, up=0, down=0, resume=None, close=True,
+                 tagged=None, tickets=2):
+    """One TLS conversation. version 13 or 12 (default: by server), kind public/internal/self
+    (certificate issuer), resume: a TLS 1.3 ticket for PSK resumption. Returns the TcpConv,
+    with .tls13 set, so callers can add application data and close it themselves."""
+    internal = _is_internal(server_ip)
+    if kind is None:
+        kind = "internal" if internal else "public"
+    if profile is None:
+        profile = "chrome" if random.random() < 0.7 else "schannel"
+    if resume is not None:
+        version = 13
+    if version is None:
+        version = 12 if (internal and random.random() < 0.6) or random.random() < 0.2 else 13
+    conv = _wire.TcpConv(_g(), pkts, host, server_ip, port, t, dm, vlan,
+                         server_ttl=128 if internal else _external_ttl(64),
+                         rtt=random.uniform(0.0004, 0.003) if internal else random.uniform(0.008, 0.06),
+                         tagged=tagged, server_os_ttl=128 if internal else 64)
+    conv.tls13 = version == 13
+    early = resume is not None and random.random() < 0.3
+    ch, sid = _wire.client_hello(sni, profile, alpn=alpn, psk=resume, early_data=early)
+    conv.c(ch, gap=random.uniform(0.0002, 0.002))
+    if version == 13:
+        if early:
+            conv.c(_wire.CCS + _wire.tls_record(23, _wire.rand_bytes(random.randint(200, 800))))
+        chain = [] if resume is not None else _wire.CERTS.chain(sni, t, kind, DOMAIN)
+        flight = (_wire.server_hello_13(sid, random.choice([0x1301, 0x1302]), psk=resume is not None)
+                  + _wire.CCS)
+        if resume is not None:
+            flight += _wire.tls_record(23, _wire.rand_bytes(random.choice([25, 41]))) + \
+                _wire.tls_record(23, _wire.rand_bytes(53))
+        else:
+            flight += _wire.tls13_server_flight(sum(len(c) + 3 for c in chain) + 4)
+        conv.s(flight, gap=conv.rtt + random.uniform(0.0005, 0.01))
+        fin = (b"" if early else _wire.CCS) + _wire.tls_record(23, _wire.rand_bytes(53))
+        conv.c(fin + (_wire.tls_app(up, True) if up else b""))
+        if tickets and resume is None:
+            conv.s(_wire.tls13_tickets(tickets) + (_wire.tls_app(down, True) if down else b""))
+            _tls_session_tickets[(host.ip, server_ip)] = (_wire.rand_bytes(random.choice([192, 208, 224])),
+                                                         t + random.randint(3600, 86400), sni)
+        elif down:
+            conv.s(_wire.tls_app(down, True))
+    else:
+        chain = _wire.CERTS.chain(sni, t, kind, DOMAIN)
+        suite = 0xC02F if profile == "schannel" or random.random() < 0.7 else 0xC030
+        offered = alpn if alpn is not None else ["h2", "http/1.1"]
+        chosen = server_alpn or (random.choice(offered) if offered else None)
+        flight = (_wire.server_hello_12(sid, suite, alpn=chosen)
+                  + _wire.tls_certificate_12(chain) + _wire.tls_server_kx_12() + _wire.tls_server_done_12())
+        conv.s(flight, gap=conv.rtt + random.uniform(0.0005, 0.01))
+        conv.c(_wire.tls_client_kx_12() + _wire.CCS + _wire.tls_finished_12())
+        conv.s(_wire.tls_new_ticket_12() + _wire.CCS + _wire.tls_finished_12())
+        if up:
+            conv.c(_wire.tls_app(up, False))
+        if down:
+            conv.s(_wire.tls_app(down, False))
+    if close:
+        conv.close(gap=random.uniform(0.05, 0.6))
+    return conv
 
 
 def build_threat_actor_chain(labeled, attacker, pivot, targets, topo,

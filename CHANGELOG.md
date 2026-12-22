@@ -1,3 +1,47 @@
+## Unreleased
+
+Kerberos, SMB2, DCE/RPC and TLS packets that Zeek, Suricata and Wireshark decode the way
+they decode real traffic, so detections keyed on protocol fields see what they would see
+on a real network.
+
+### Changed
+- New `mirage/wire.py` builds the protocols to their specifications: Kerberos in DER
+  (AS-REQ, pre-auth KRB-ERROR, AS-REP, TGS-REQ/REP, AP-REQ/REP), SPNEGO with Kerberos or
+  NTLMSSP (NTLMv2, with MIC), SMB 3.1.1 (negotiate contexts, session setup, tree connect,
+  create, read, write, IOCTL, close, logoff), DCE/RPC with NDR stubs, TLS 1.2 and 1.3
+  (Chromium and SChannel ClientHellos, certificate chains, PSK resumption, 0-RTT) and
+  X.509 certificates with fictional issuers. TCP conversations have ordered timestamps,
+  consistent sequence and ACK numbers, MSS-sized segments and a clean close.
+- Benign traffic: a Windows logon is AS-REQ, KDC_ERR_PREAUTH_REQUIRED, AS-REQ with
+  PA-ENC-TIMESTAMP, AS-REP and two service tickets; file access is SMB 3.1.1 with Kerberos
+  authentication that opens and reads or saves a file; HTTPS, HTTP/2 and IMAPS do full TLS
+  handshakes (TLS 1.3 mostly, TLS 1.2 with certificates for internal servers).
+- Attack steps: Kerberoasting asks only for RC4 tickets and gets RC4 service tickets;
+  pass-the-hash is a full NTLMSSP exchange as the pivot's user from its workstation, then
+  an ADMIN$ connect; the lsarpc step opens the pipe, binds and calls LsarOpenPolicy2 and
+  LsarEnumerateAccounts; PsExec writes a PE service binary to ADMIN$ and calls
+  OpenSCManagerW, CreateServiceW and StartServiceW over svcctl; DCSync asks the endpoint
+  mapper on TCP 135 for DRSUAPI and runs a Kerberos-sealed DRSBind/DRSGetNCChanges on the
+  port it returns (it was raw DCE/RPC on port 445); C2 beacons use TLS 1.2 with a
+  self-signed certificate; exfiltration uploads resume the C2's TLS 1.3 session.
+- TCP: a SYN-ACK carries timestamps only when the SYN did; delayed ACKs no longer move
+  past the sender's next segment; the duplicate ACKs before an injected retransmission
+  carry the receiver's own sequence number and window (they were random).
+- The C2 IOC rules (Suricata and Sigma) also match the beacon's server name, since
+  phishing and exfiltration reach the same address over TLS.
+- Two builds with one seed in one process now give the same capture (per-run caches are
+  cleared when a build starts).
+- Results on seed 42 (generic chain and five actors): `mirage validate` still passes all
+  195 rules; the GENERIC one-way upload rule no longer matches benign uploads (a real TLS
+  server sends its certificate, so the connection is not one-way).
+
+### Added
+- `tests/test_wire.py`: structure tests for every message type, TCP consistency tests for
+  every rebuilt generator, and decoding tests that run TShark, Suricata and Zeek (each
+  skipped when missing; Zeek can run from Docker with `MIRAGE_ZEEK_IMAGE`).
+- CI job that installs TShark and Suricata and runs Zeek from its Docker image to decode a
+  generated capture.
+
 ## [1.4.0] — 2026-12-21
 
 Test your own detection rules against Mirage. `mirage test` runs your Suricata and Sigma

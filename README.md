@@ -31,17 +31,17 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" mirage-pcap \
               --output-dir runs --output apt29.pcapng
 ```
 
-That takes about 10 seconds and writes 13 files to `runs/`: 11,956 packets, Zeek logs,
-219 Windows and Sysmon events, 15 Suricata rules, 13 Sigma rules and a PDF report.
+That takes about 10 seconds and writes 13 files to `runs/`: 16,305 packets, Zeek logs,
+216 Windows and Sysmon events, 15 Suricata rules, 13 Sigma rules and a PDF report.
 Every malicious frame is labelled in its PCAPNG comment:
 
 ```console
 $ tshark -r runs/apt29.pcapng -Y frame.comment -T fields -e frame.number -e frame.comment
-41      label=malicious|phase=command_and_control|ttp=T1071.001
-237     label=malicious|phase=recon|ttp=T1069.002
-711     label=malicious|phase=initial_access|ttp=T1566.002
-2514    label=malicious|phase=credential_access|ttp=T1003.006
-3854    label=malicious|phase=lateral_movement|ttp=T1550.002
+1       label=malicious|phase=command_and_control|ttp=T1071.001
+257     label=malicious|phase=recon|ttp=T1069.002
+801     label=malicious|phase=initial_access|ttp=T1566.002
+3019    label=malicious|phase=credential_access|ttp=T1003.006
+4937    label=malicious|phase=lateral_movement|ttp=T1550.002
 ...
 ```
 
@@ -51,11 +51,11 @@ Run Suricata with the generated rules on the generated capture, and every rule f
 $ suricata -r runs/apt29.pcapng -S runs/apt29.rules -k none -l /tmp/suricata \
            --set "vars.address-groups.HOME_NET=[10.0.0.0/8]"
 $ sed -E 's/^.*\[\*\*\] \[[0-9:]+\] (.*) \[\*\*\].*$/\1/' /tmp/suricata/fast.log | sort | uniq -c | sort -rn | head -5
-      5 APT29 T1071.001 Command And Control [SPECIFIC] TLS session from this run's pivot to its C2 address
+      6 MITRE T1566.002 Initial Access [GENERIC] TLS to a 'sharepoint-' lookalike server name
+      6 APT29 T1566.002 Initial Access [SPECIFIC] TLS to this run's lookalike server name docs.sharepoint-oihttd.com
+      5 APT29 T1071.001 Command And Control [SPECIFIC] TLS session from this run's pivot to its C2 address (telemetry.microsoft.com)
       2 MITRE T1041 Exfiltration [GENERIC] One-way HTTPS upload: over 10 kB sent, under 1 kB received
       2 APT29 T1041 Exfiltration [SPECIFIC] One-way upload from this run's pivot to its C2
-      1 MITRE T1569.002 Execution [GENERIC] Remote service control (SVCCTL bind over SMB): PsExec, sc.exe, remote installers
-      1 MITRE T1566.002 Initial Access [GENERIC] TLS to a 'sharepoint-' lookalike server name
 ```
 
 Then let Mirage check every Suricata and Sigma rule against its own labels:
@@ -91,19 +91,41 @@ Suricata 7.0.3, pySigma 2.5.0). CI runs the same check on every commit.
 
 | Run | Suricata rules load and fire | Sigma rules fire | ATT&CK techniques caught | Rules that also matched benign traffic |
 |-----|------------------------------|------------------|--------------------------|----------------------------------------|
-| Generic 9-phase chain | 22 of 22 | 25 of 25 | 11 of 11 | 2 |
+| Generic 9-phase chain | 22 of 22 | 25 of 25 | 11 of 11 | 1 |
 | APT29 | 15 of 15 | 13 of 13 | 7 of 7 | 0 |
-| FIN7 | 19 of 19 | 22 of 22 | 9 of 9 | 2 |
-| LAPSUS$ | 13 of 13 | 13 of 13 | 7 of 7 | 1 |
-| Lazarus | 17 of 17 | 18 of 18 | 9 of 10 | 2 |
+| FIN7 | 19 of 19 | 22 of 22 | 9 of 9 | 1 |
+| LAPSUS$ | 13 of 13 | 13 of 13 | 7 of 7 | 0 |
+| Lazarus | 17 of 17 | 18 of 18 | 9 of 10 | 1 |
 | Volt Typhoon | 10 of 10 | 8 of 8 | 4 of 5 | 0 |
 
 The two techniques without a rule are a trojanized update (Lazarus, T1195.002) and a
 web exploit (Volt Typhoon, T1190): their packets carry nothing a network rule could tell
-from normal traffic, and the rule file says so. The benign matches are the GENERIC one-way
-upload rule catching a cloud sync upload, and the Sigma ICMP building block, which
-matches all ICMP by design (the threshold rule built on it, which is the alert, has no
-benign matches).
+from normal traffic, and the rule file says so. The benign match is the Sigma ICMP
+building block, which matches all ICMP by design (the threshold rule built on it, which is
+the alert, has no benign matches).
+
+## What real tools see
+
+Kerberos, SMB2, DCE/RPC and TLS are built to their specifications, so Zeek, Suricata and
+Wireshark/TShark decode them the way they decode real traffic. On 12 runs (the generic
+chain and the five actors, seeds 42 and 7) TShark reports no malformed Kerberos, SMB2,
+DCE/RPC or TLS packet, Suricata no parser error or anomaly on them (apart from its
+`weak_encryption` notice on the RC4 tickets that Kerberoasting asks for), and Zeek no
+`weird` or analyzer failure on ports 88, 135, 443, 445 or 993. Zeek fills:
+
+- `kerberos.log`: AS and TGS requests with client, service, cipher and the pre-auth error a
+  Windows logon starts with; Kerberoasting shows as `rc4-hmac` service tickets.
+- `smb_mapping.log`, `smb_files.log`, `files.log` and `pe.log`: share connects (ADMIN$,
+  IPC$, SYSVOL...), the files users open and save, and the PsExec service binary.
+- `dce_rpc.log`: `svcctl` CreateServiceW/StartServiceW (PsExec), `lsarpc` calls, `epmapper`
+  and `drsuapi` DRSGetNCChanges (DCSync, Kerberos-sealed on its own TCP port).
+- `ntlm.log`: the pass-the-hash logons, with user, domain and workstation.
+- `ssl.log` and `x509.log`: TLS 1.2 and 1.3 with version, cipher, curve, server name and
+  ALPN. ClientHellos look like Chromium's (with GREASE) or Windows SChannel's, so JA3 and
+  JA4 fingerprints vary as they do on a real network. TLS 1.2 servers send certificate
+  chains and the C2 a self-signed certificate; the certificate authorities are fictional.
+
+`tests/test_wire.py` checks all of this with whichever of the three tools is installed.
 
 ## What's in a run
 
@@ -433,7 +455,7 @@ The `correlation_id` field on every malicious endpoint event contains the Wiresh
 
 **Attack chain**: ICMP sweep, SYN scan, RDP brute force, EternalBlue (MS17-010), Kerberoasting, Mimikatz/LSASS, Pass-the-Hash, PsExec, HTTP C2, DNS tunneling, HTTPS exfil, LDAP recon (BloodHound-style), DCSync, WMI remote execution, MFA fatigue, slow DNS C2, long-interval HTTPS C2
 
-**Packet fidelity**: Per-host IP.id counters with OS-differentiated step sizes, OS-accurate TCP SYN options (Linux vs Windows), DNS TTL-based cache suppression, TLS session ticket resumption, HTTP/2 binary framing, TCP retransmission injection (0.2% default), delayed ACK coalescing (40% of pure ACKs), IP fragmentation, TTL hop decrement for external traffic
+**Packet fidelity**: Spec-conformant Kerberos (DER), SPNEGO/NTLMSSP, SMB 3.1.1, DCE/RPC with NDR stubs, TLS 1.2/1.3 and X.509 (see [What real tools see](#what-real-tools-see)), TCP conversations with ordered timestamps, consistent sequence/ACK numbers and MSS-sized segments, per-host IP.id counters with OS-differentiated step sizes, OS-accurate TCP SYN options (Linux vs Windows), DNS TTL-based cache suppression, TLS 1.3 PSK session resumption, TCP retransmission injection (0.2% default), delayed ACK coalescing (40% of pure ACKs), IP fragmentation, TTL hop decrement for external traffic
 
 ## CLI reference
 
