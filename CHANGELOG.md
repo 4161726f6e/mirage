@@ -1,8 +1,9 @@
-## Unreleased
+## [1.5.0] — 2026-12-23
 
-Kerberos, SMB2, DCE/RPC and TLS packets that Zeek, Suricata and Wireshark decode the way
-they decode real traffic, so detections keyed on protocol fields see what they would see
-on a real network.
+How robust are your rules? `mirage evade` disguises each attack step the way operators do
+(31 network evasion forms) and scores which of your Suricata and Sigma rules still catch it.
+Kerberos, SMB2, DCE/RPC and TLS packets are now built to their specifications, so Zeek,
+Suricata and Wireshark decode them the way they decode real traffic.
 
 ### Added
 - **Network evasion forms** (`mirage/evasion.py`): 31 disguises of attack steps that public
@@ -55,13 +56,19 @@ on a real network.
 - Results on seed 42 (generic chain and five actors): `mirage validate` still passes all
   195 rules; the GENERIC one-way upload rule no longer matches benign uploads (a real TLS
   server sends its certificate, so the connection is not one-way).
+- The same seed gives different output than 1.4.0 (new random draws). Captures are about
+  twice as large (the README APT29 run: 2.7 MB to 6.2 MB) and generation is about 50% slower
+  (7.6 s to 11.4 s), from real file reads, certificates and handshakes.
 
-### Added
+### Tests
 - `tests/test_wire.py`: structure tests for every message type, TCP consistency tests for
   every rebuilt generator, and decoding tests that run TShark, Suricata and Zeek (each
   skipped when missing; Zeek can run from Docker with `MIRAGE_ZEEK_IMAGE`).
 - CI job that installs TShark and Suricata and runs Zeek from its Docker image to decode a
   generated capture.
+- `tests/test_evasion.py`: catalog checks, each form changes its traffic and is recorded,
+  evaded captures decode in TShark with no malformed packet, and `mirage evade` finds the
+  AES Kerberoast blind spot. A CI job runs `mirage evade` on the generic chain and APT29.
 
 ## [1.4.0] — 2026-12-21
 
