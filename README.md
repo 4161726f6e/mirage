@@ -413,6 +413,31 @@ SARIF. A GitHub Action (`uses: 4161726f6e/mirage@v1.4.0`) runs it in CI with the
 summary and code-scanning annotations on your rule files. See
 [docs/test-your-rules.md](https://github.com/4161726f6e/mirage/blob/main/docs/test-your-rules.md).
 
+### How robust are your rules: `mirage evade`
+
+A rule that fires on the textbook form of an attack may miss it once an operator disguises it.
+`mirage evade` generates disguised forms of each attack step — a beacon on a new server name or
+port, an AES Kerberoast, a hex DNS tunnel, PsExec with a renamed service, service control over
+TCP — and scores which of your rules still fire:
+
+```bash
+mirage evade --actor APT29                      # score the run's own rules
+mirage evade --rules detections/ --actor all --fail-on-blind-spots --markdown summary.md
+```
+
+```console
+  By technique (how many disguised forms a rule still catches):
+    technique    robustness       forms  blind spots
+    T1558.003    ######.... 67%   2/3    kerberoast-aes
+    T1071.001    ########## 100%  4/4    -
+  overall rule robustness 48%; 2 technique(s) with a blind spot
+```
+
+Every form is public tradecraft and still decodes cleanly in Zeek, Suricata and Wireshark, so a
+miss is the rule's blind spot, not a malformed packet. `mirage --list-evasions` lists the forms;
+`mirage --evasion FORM ...` generates one disguised run. See
+[docs/network-evasion.md](https://github.com/4161726f6e/mirage/blob/main/docs/network-evasion.md).
+
 ### Zeek logs
 
 The five Zeek log files include three non-standard columns at the end of each row: `label`, `mitre_phase`, and `mitre_ttp`. These carry ground-truth annotations for SIEM training.
@@ -492,6 +517,8 @@ Output:
   --output FILE       output PCAPNG path (default: enterprise_output.pcapng)
   --no-report         skip PDF report generation
   --no-detections     skip Sigma/Suricata/Zeek/Windows event generation
+  --evasion FORM      disguise attack steps with a network evasion form (repeatable)
+  --list-evasions     list the network evasion forms and exit
 
 Validation (subcommand):
   mirage validate RUN [RUN ...]   check a run's rules load and fire on its own output
@@ -510,6 +537,14 @@ Testing your rules (subcommand):
   --must-catch LIST   techniques that must be caught
   --fail-on-false-positives / --fail-on-gaps
   --json / --csv / --markdown / --junit / --sarif FILE
+
+Network-rule robustness (subcommand):
+  mirage evade [--actor NAME ...]      score rules against disguised attack forms
+  --rules PATH        rules to score (default: each run's own rules)
+  --forms FORM        only these evasion forms (default: every form that applies)
+  --require LIST      engines that must be installed (missing one = exit 3)
+  --fail-under FRACTION / --fail-on-blind-spots
+  --json / --csv / --markdown / --junit FILE
 ```
 
 ## Programmatic API

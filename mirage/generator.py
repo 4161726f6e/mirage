@@ -79,6 +79,7 @@ from scapy.all import (
 )
 from scapy.utils import PcapNgWriter
 from mirage import wire as _wire
+from mirage import evasion as _ev
 
 # ── Constants ───────────────────────────────────────────────────────────────
 
@@ -932,6 +933,25 @@ def _dns_tunnel_label(length: int = 50) -> str:
     b32_chars = "abcdefghijklmnopqrstuvwxyz234567"
     return "".join(random.choice(b32_chars) for _ in range(length))
 
+def _dns_hex_label(length: int = 50) -> str:
+    """A hex-encoded DNS tunnel label, as dnscat2 sends by default."""
+    return "".join(random.choice("0123456789abcdef") for _ in range(length))
+
+def _dns_tunnel_qname(c2d: str):
+    """(labels-before-the-domain, qtype) for a tunnel query, honouring active evasion forms.
+    Returns a qname string and a qtype name."""
+    qtype = "TXT"
+    if _ev.on("dns-cname-queries"):
+        qtype = "CNAME"; _ev.detail("qtype", "CNAME")
+    if _ev.on("dns-short-labels"):
+        _ev.detail("labels", "4-5 short labels")
+        parts = [_dns_tunnel_label(random.randint(10, 14)) for _ in range(random.randint(4, 5))]
+        return ".".join(parts) + "." + c2d, qtype
+    if _ev.on("dns-hex-labels"):
+        _ev.detail("encoding", "hex")
+        return _dns_hex_label(random.randint(44, 55)) + "." + c2d, qtype
+    return _dns_tunnel_label(random.randint(44, 55)) + "." + c2d, qtype
+
 
 # ── BENIGN protocol generators ────────────────────────────────────────────────
 
@@ -1614,11 +1634,34 @@ def gen_nmap_syn(pkts: list, attacker: Host, target_ip: str, off: float,
     t   = off; dm = gw_mac or "ff:ff:ff:ff:ff:ff"
     ports = [21,22,23,25,53,80,110,135,139,143,389,443,445,1433,3306,3389,5985,5986,8080,8443]
     tagged = []
+    spacing = .025
+    if _ev.on("scan-polite"):
+        spacing = 0.4; _ev.detail("pace", "~0.4 s between probes (nmap -T2)")
+    if _ev.on("scan-connect"):
+        _ev.detail("scan", "TCP connect() scan")
+        for i, port in enumerate(ports):
+            sp = random.randint(45000, 65000); ct = t + i * jit(spacing)
+            if port in [80,443,445,3389,22,5985]:
+                sc, ss, _wc, _ws = _tcp_hs(pkts, attacker.ip, target_ip, sp, port, ct, attacker, dm, vlan)
+                for pk in pkts[-3:]: tagged.append(pk)
+                rst = (_eth(attacker.mac,dm,vlan)/_ip(attacker.ip,target_ip,attacker.os_ttl)/
+                       TCP(sport=sp,dport=port,flags="R",seq=sc,ack=ss))
+                rst.time = ct + jit(.01); pkts.append(rst); tagged.append(rst)
+            else:
+                seq = random.randint(100000,999999)
+                syn = (_eth(attacker.mac,dm,vlan)/_ip(attacker.ip,target_ip,attacker.os_ttl)/
+                       TCP(sport=sp,dport=port,flags="S",seq=seq,window=_tcp_window(attacker.os_ttl),
+                           options=_tcp_opts_syn(attacker.os_ttl, attacker.ip)))
+                syn.time = ct; pkts.append(syn); tagged.append(syn)
+                ra = (_eth(dm,attacker.mac,vlan)/_ip(target_ip,attacker.ip,_external_ttl())/
+                      TCP(sport=port,dport=sp,flags="RA",seq=0,ack=seq+1))
+                ra.time = ct+jit(.001); pkts.append(ra); tagged.append(ra)
+        return tagged
     for i,port in enumerate(ports):
         seq = random.randint(100000,999999)
         syn = (_eth(attacker.mac,dm,vlan)/_ip(attacker.ip,target_ip,56)/
                TCP(sport=random.randint(45000,65000),dport=port,flags="S",seq=seq,window=1024,options=[("MSS",1460)]))
-        syn.time = t+i*jit(.025); tagged.append(syn); pkts.append(syn)
+        syn.time = t+i*jit(spacing); tagged.append(syn); pkts.append(syn)
         if port in [80,443,445,3389,22,5985]:
             sa = (_eth(dm,attacker.mac,vlan)/_ip(target_ip,attacker.ip)/
                   TCP(sport=port,dport=syn[TCP].sport,flags="SA",seq=random.randint(100000,999999),ack=seq+1))
@@ -1644,11 +1687,14 @@ def gen_nmap_syn(pkts: list, attacker: Host, target_ip: str, off: float,
 def gen_icmp_sweep(pkts: list, attacker: Host, subnet_prefix: str, off: float,
                    gw_mac: str = "", vlan: int = 0) -> List[object]:
     t  = off; dm = gw_mac or "ff:ff:ff:ff:ff:ff"; tagged = []
+    spacing = .02
+    if _ev.on("sweep-slow"):
+        spacing = 1.5; _ev.detail("pace", "1-2 s between probes")
     for i in range(1, 50):
         target = f"{subnet_prefix}{i}"
         rq = (_eth(attacker.mac,dm,vlan)/_ip(attacker.ip,target,64)/
               ICMP(type=8,id=0xdead,seq=i)/Raw(load=b"\xab"*32))
-        rq.time = t+i*jit(.02); pkts.append(rq); tagged.append(rq)
+        rq.time = t+i*jit(spacing); pkts.append(rq); tagged.append(rq)
         if i%3==0:
             rp = (_eth(dm,attacker.mac,vlan)/_ip(target,attacker.ip)/
                   ICMP(type=0,id=0xdead,seq=i)/Raw(load=b"\xab"*32))
@@ -1660,19 +1706,31 @@ def gen_rdp_brute(pkts: list, attacker: Host, target_ip: str, off: float,
     t   = off; dm = gw_mac or "ff:ff:ff:ff:ff:ff"; tagged = []
     creds = [("administrator","Password1"),("admin","admin"),("Administrator","Welcome1"),
              ("user","Password123"),("svc_backup","Backup2024!"),("Administrator","Summer2024")]
+    spacing, cookie = 2.0, True
+    if _ev.on("rdp-slow"):
+        spacing = 45.0; _ev.detail("pace", "30-60 s between attempts")
+    if _ev.on("rdp-no-cookie"):
+        cookie = False; _ev.detail("request", "RDP negotiation request, no mstshash cookie")
     for i,(user,_) in enumerate(creds):
         sp = random.randint(49152,65535)
-        sc, ss, _wc, _ws = _tcp_hs(pkts, attacker.ip, target_ip, sp, 3389, t+i*2, attacker, dm, vlan)
-        x224 = (b"\x03\x00\x00\x13\x0e\xe0\x00\x00\x00\x00\x00" +
-                b"Cookie: mstshash=" + user.encode() + b"\r\n")
+        ct = t + i*jit(spacing) if spacing != 2.0 else t + i*2
+        sc, ss, _wc, _ws = _tcp_hs(pkts, attacker.ip, target_ip, sp, 3389, ct, attacker, dm, vlan)
+        if cookie:
+            x224 = (b"\x03\x00\x00\x13\x0e\xe0\x00\x00\x00\x00\x00" +
+                    b"Cookie: mstshash=" + user.encode() + b"\r\n")
+        else:
+            # X.224 Connection Request with only an RDP_NEG_REQ (TLS + CredSSP), no cookie
+            neg = b"\x01\x00\x08\x00\x03\x00\x00\x00"
+            body = b"\xe0\x00\x00\x00\x00\x00" + neg
+            x224 = b"\x03\x00" + struct.pack(">H", 4 + 1 + len(body)) + bytes([1 + len(body)]) + body
         rp = (_eth(attacker.mac,dm,vlan)/_ip(attacker.ip,target_ip,attacker.os_ttl)/
               TCP(sport=sp,dport=3389,flags="PA",seq=sc,ack=ss,window=_tcp_window(128))/Raw(load=x224))
-        rp.time = t+i*2+.05; pkts.append(rp); tagged.append(rp); sc += len(x224)
+        rp.time = ct+.05; pkts.append(rp); tagged.append(rp); sc += len(x224)
         disc = b"\x03\x00\x00\x0b\x06\xd0\x00\x00\x12\x34\x00"
         dr = (_eth(dm,attacker.mac,vlan)/_ip(target_ip,attacker.ip)/
               TCP(sport=3389,dport=sp,flags="PA",seq=ss,ack=sc,window=_tcp_window(64))/Raw(load=disc))
         dr.time = rp.time+jit(.1); pkts.append(dr); tagged.append(dr); ss += len(disc)
-        _tcp_fin(pkts,attacker.ip,target_ip,sp,3389,sc,ss,dr.time+.1,attacker,dm,vlan)
+        _tcp_fin(pkts,attacker.ip,target_ip,sp,3389,sc,ss,dr.time+.1,attacker,dm,vlan)  # noqa
     return tagged
 
 def gen_eternalblue(pkts: list, attacker: Host, target_ip: str, off: float,
@@ -1697,19 +1755,25 @@ def gen_dns_tunnel(pkts: list, attacker: Host, off: float,
                    topo: dict, vlan: int = 0) -> List[object]:
     t  = off; dc  = topo["dc_ip"]; dc_mac = topo["dc_mac"]; tagged = []
     c2d = random.choice(C2_DOMAINS)
+    pace = 2.0
+    if _ev.on("dns-slow"):
+        pace = 20.0; _ev.detail("pace", "15-25 s between queries")
     for i in range(20):
-        chunk = _dns_tunnel_label(random.randint(44, 55))   # realistic dnscat2/iodine label
-        qname = f"{chunk}.{c2d}"
+        qname, qt = _dns_tunnel_qname(c2d)
         txid  = random.randint(1,65535)
         q = (_eth(attacker.mac,dc_mac,vlan)/_ip(attacker.ip,dc,attacker.os_ttl)/
              UDP(sport=random.randint(1024,65000),dport=53)/
-             DNS(id=txid,rd=1,qd=DNSQR(qname=qname,qtype="TXT")))
-        q.time = t+i*jit(2.0); pkts.append(q); tagged.append(q)
-        txt = base64.b64encode(bytes(random.randint(0,255) for _ in range(50))).decode()
+             DNS(id=txid,rd=1,qd=DNSQR(qname=qname,qtype=qt)))
+        q.time = t+i*jit(pace); pkts.append(q); tagged.append(q)
+        if qt == "CNAME":
+            ans = DNSRR(rrname=qname,type="CNAME",ttl=0,
+                        rdata=(_dns_tunnel_label(random.randint(20,40))+"."+c2d).encode())
+        else:
+            txt = base64.b64encode(bytes(random.randint(0,255) for _ in range(50))).decode()
+            ans = DNSRR(rrname=qname,type="TXT",ttl=0,rdata=txt.encode())
         r = (_eth(dc_mac,attacker.mac,vlan)/_ip(dc,attacker.ip)/
              UDP(sport=53,dport=q[UDP].sport)/
-             DNS(id=txid,qr=1,ra=1,qd=DNSQR(qname=qname,qtype="TXT"),
-                 an=DNSRR(rrname=qname,type="TXT",ttl=0,rdata=txt.encode())))
+             DNS(id=txid,qr=1,ra=1,qd=DNSQR(qname=qname,qtype=qt),an=ans))
         r.time = q.time+jit(.04); pkts.append(r); tagged.append(r)
     return tagged
 
@@ -1718,25 +1782,40 @@ def gen_http_c2(pkts: list, attacker: Host, c2_ip: str, off: float,
     t  = off; dm = gw_mac or "ff:ff:ff:ff:ff:ff"; tagged = []
     uris = ["/jquery-3.3.1.min.js","/push","/api/v1/collect","/pixel.gif","/updates/","/api/telemetry"]
     ua   = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/115.0"
+    dport, host, method, interval = 80, c2_ip, "GET", 60
+    if _ev.on("http-c2-domain-host"):
+        host = random.choice(["cdn.jquery-mirror.com","static.cloudmetrics.io","telemetry.app-cdn.net"])
+        _ev.detail("host", host)
+    if _ev.on("http-c2-post"):
+        method = "POST"; _ev.detail("method", "POST")
+    if _ev.on("http-c2-slow"):
+        interval = 300; count = min(count, 6); _ev.detail("interval", "~300 s")
+    if _ev.on("http-c2-port-8080"):
+        dport = 8080; _ev.detail("port", 8080)
     for i in range(count):
         sp   = random.randint(49152,65535)
-        cur_t = t + i*60*(1+random.uniform(-.15,.15))
-        sc, ss, _wc, _ws = _tcp_hs(pkts, attacker.ip, c2_ip, sp, 80, cur_t, attacker, dm, vlan)
+        cur_t = t + i*interval*(1+random.uniform(-.15,.15))
+        sc, ss, _wc, _ws = _tcp_hs(pkts, attacker.ip, c2_ip, sp, dport, cur_t, attacker, dm, vlan)
         cookie = base64.b64encode(bytes(random.randint(0,255) for _ in range(32))).decode()
         uri    = random.choice(uris)
-        req = (f"GET {uri} HTTP/1.1\r\nHost: {c2_ip}\r\nUser-Agent: {ua}\r\n"
-               f"Accept: */*\r\nCookie: __utma={cookie}\r\nConnection: keep-alive\r\n\r\n").encode()
+        if method == "POST":
+            body = base64.b64encode(bytes(random.randint(0,255) for _ in range(random.randint(80,240)))).decode().encode()
+            req = (f"POST {uri} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {ua}\r\n"
+                   f"Accept: */*\r\nContent-Length: {len(body)}\r\nConnection: keep-alive\r\n\r\n").encode() + body
+        else:
+            req = (f"GET {uri} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {ua}\r\n"
+                   f"Accept: */*\r\nCookie: __utma={cookie}\r\nConnection: keep-alive\r\n\r\n").encode()
         rp = (_eth(attacker.mac,dm,vlan)/_ip(attacker.ip,c2_ip,attacker.os_ttl)/
-              TCP(sport=sp,dport=80,flags="PA",seq=sc,ack=ss,window=_tcp_window(128))/Raw(load=req))
+              TCP(sport=sp,dport=dport,flags="PA",seq=sc,ack=ss,window=_tcp_window(128))/Raw(load=req))
         rp.time = cur_t+.05; pkts.append(rp); tagged.append(rp); sc += len(req)
         body = bytes(random.randint(0,255) for _ in range(random.randint(200,1024)))
         resp = (b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
                 b"Cache-Control: no-cache\r\nContent-Length: " +
                 str(len(body)).encode() + b"\r\n\r\n" + body)
         rr = (_eth(dm,attacker.mac,vlan)/_ip(c2_ip,attacker.ip)/
-              TCP(sport=80,dport=sp,flags="PA",seq=ss,ack=sc,window=_tcp_window(64))/Raw(load=resp))
+              TCP(sport=dport,dport=sp,flags="PA",seq=ss,ack=sc,window=_tcp_window(64))/Raw(load=resp))
         rr.time = cur_t+jit(.12); pkts.append(rr); tagged.append(rr); ss += len(resp)
-        _tcp_fin(pkts,attacker.ip,c2_ip,sp,80,sc,ss,cur_t+.3,attacker,dm,vlan)
+        _tcp_fin(pkts,attacker.ip,c2_ip,sp,dport,sc,ss,cur_t+.3,attacker,dm,vlan)
     return tagged
 
 def gen_pth(pkts: list, attacker: Host, target_ip: str, off: float,
@@ -1776,16 +1855,30 @@ def gen_kerberoast(pkts: list, attacker: Host, off: float,
         f"CIFS/filesvr.{DOMAIN}", f"HOST/dc01.{DOMAIN}",
         f"TERMSRV/rdp01.{DOMAIN}", f"SMTP/mail01.{DOMAIN}",
     ]
+    etype, tkt_etype, spacing, over_tcp = _wire.KRB_RC4, _wire.KRB_RC4, .5, False
+    if _ev.on("kerberoast-aes"):
+        etype, tkt_etype = _wire.KRB_AES256, _wire.KRB_AES256; _ev.detail("etype", "AES256 (0x12)")
+    if _ev.on("kerberoast-slow"):
+        spacing = 120.0; _ev.detail("pace", "90-150 s between tickets")
+    if _ev.on("kerberoast-tcp"):
+        over_tcp = True; _ev.detail("transport", "TCP/88")
+    etypes = [_wire.KRB_AES256, _wire.KRB_AES128] if etype != _wire.KRB_RC4 else [_wire.KRB_RC4]
     tgt = _krb_tgts.get(attacker.ip) or _wire.krb_ticket(REALM, ("krbtgt", REALM), _wire.KRB_AES256, 2, 900)
     for i, spn in enumerate(spns):
-        cur = t + i * jit(.5)
+        cur = t + i * jit(spacing)
         sname = tuple(spn.split("/", 1))
-        req = _wire.krb_tgs_req(tgt, REALM, sname, random.getrandbits(31), etypes=[_wire.KRB_RC4],
+        req = _wire.krb_tgs_req(tgt, REALM, sname, random.getrandbits(31), etypes=etypes,
                                 options=0x40810010)
-        rep = _wire.krb_tgs_rep(attacker.username, REALM, sname, _wire.KRB_RC4,
-                                ticket_len=random.randint(860, 980), kvno=2)
-        _wire.udp_exchange(_g(), pkts, attacker, dc, dc_mac, 88, cur,
-                           [(True, req, 0.0), (False, rep, jit(.004))], vlan, tagged=tagged)
+        rp = _wire.krb_tgs_rep(attacker.username, REALM, sname, tkt_etype,
+                               ticket_len=random.randint(860, 980), kvno=2)
+        if over_tcp:
+            conv = _wire.TcpConv(_g(), pkts, attacker, dc, 88, cur, dc_mac, vlan, tagged=tagged)
+            conv.c(struct.pack(">I", len(req)) + req, gap=random.uniform(0.0005, 0.003))
+            conv.s(struct.pack(">I", len(rp)) + rp, gap=random.uniform(0.002, 0.02))
+            conv.close(gap=random.uniform(0.01, 0.1))
+        else:
+            _wire.udp_exchange(_g(), pkts, attacker, dc, dc_mac, 88, cur,
+                               [(True, req, 0.0), (False, rp, jit(.004))], vlan, tagged=tagged)
     return tagged
 
 def gen_mimikatz(pkts: list, attacker: Host, target_ip: str, off: float,
@@ -1797,7 +1890,9 @@ def gen_mimikatz(pkts: list, attacker: Host, target_ip: str, off: float,
     conv, smb = _smb_open(pkts, attacker, target_ip, server, off, dm, vlan, tagged)
     _smb_auth_kerberos(conv, smb, attacker, server)
     _smb_tree(conv, smb, f"\\\\{server}\\IPC$", pipe=True)
-    fid = _smb_pipe_bind(conv, smb, "lsarpc", _wire.LSARPC_UUID, 0, "\\PIPE\\lsass")
+    pipe_name = "lsass" if _ev.on("lsarpc-via-lsass-pipe") else "lsarpc"
+    if pipe_name != "lsarpc": _ev.detail("pipe", "\\PIPE\\lsass")
+    fid = _smb_pipe_bind(conv, smb, pipe_name, _wire.LSARPC_UUID, 0, "\\PIPE\\lsass")
     short = server.split(".")[0].upper()
     req = _wire.Ndr().ptr().wstr("\\\\" + short)
     req.u32(24).ptr(False).ptr(False).u32(0).ptr(False).ptr().u32(12).u16(2).raw(b"\x01\x00")
@@ -1833,11 +1928,20 @@ def gen_psexec(pkts: list, attacker: Host, target_ip: str, off: float,
     dm = gw_mac or "ff:ff:ff:ff:ff:ff"; tagged = []
     server = _name_of(target_ip) or f"dc01.{DOMAIN}"
     short = server.split(".")[0].upper()
+    svc_name = "PSEXESVC"
+    if _ev.on("psexec-renamed-service"):
+        svc_name = random.choice(["WinUpdateSvc", "HealthSvc", "SysMonitor", "RemComSvc"]) + \
+            str(random.randint(100, 999))
+        _ev.detail("service", svc_name)
+    bin_name = svc_name + ".exe"
+    over_tcp = _ev.on("svcctl-over-tcp")
+    if over_tcp:
+        _ev.detail("service_control", "MS-SCMR over RPC on a dynamic TCP port (EPM on 135)")
     conv, smb = _smb_open(pkts, attacker, target_ip, server, off, dm, vlan, tagged)
     _smb_auth_kerberos(conv, smb, attacker, server)
     _smb_tree(conv, smb, f"\\\\{server}\\ADMIN$", pipe=False)
     admin_tree = smb.tree
-    conv.c(smb.create_req("PSEXESVC.exe", access=0x0012019F, disposition=5, options=0x44))
+    conv.c(smb.create_req(bin_name, access=0x0012019F, disposition=5, options=0x44))
     resp, fid = smb.create_resp(conv.t, created=True)
     conv.s(resp)
     binary = _fake_pe(random.randint(9000, 15000))
@@ -1845,16 +1949,44 @@ def gen_psexec(pkts: list, attacker: Host, target_ip: str, off: float,
     conv.s(smb.write_resp(len(binary)))
     conv.c(smb.close_req(fid), gap=random.uniform(0.001, 0.005))
     conv.s(smb.close_resp())
-    _smb_tree(conv, smb, f"\\\\{server}\\IPC$", pipe=True)
-    pfid = _smb_pipe_bind(conv, smb, "svcctl", _wire.SVCCTL_UUID, 2, "\\PIPE\\ntsvcs")
     scm = bytes(4) + _wire.rand_bytes(16)
     svc = bytes(4) + _wire.rand_bytes(16)
-    req = _wire.Ndr().ptr().wstr("\\\\" + short).ptr().wstr("ServicesActive").u32(0x000F003F)
-    _smb_rpc_call(conv, smb, pfid, 15, req.bytes(), scm + bytes(4), call_id=2)
-    req = _wire.Ndr().raw(scm).wstr("PSEXESVC").ptr().wstr("PSEXESVC")
-    req.u32(0x000F01FF).u32(0x10).u32(3).u32(1).wstr("%SystemRoot%\\PSEXESVC.exe")
-    req.ptr(False).ptr(False).ptr(False).u32(0).ptr(False).ptr(False).u32(0)
-    _smb_rpc_call(conv, smb, pfid, 12, req.bytes(), bytes(4) + svc + bytes(4), call_id=3)
+    open_scm = _wire.Ndr().ptr().wstr("\\\\" + short).ptr().wstr("ServicesActive").u32(0x000F003F)
+    create = _wire.Ndr().raw(scm).wstr(svc_name).ptr().wstr(svc_name)
+    create.u32(0x000F01FF).u32(0x10).u32(3).u32(1).wstr("%SystemRoot%\\" + bin_name)
+    create.ptr(False).ptr(False).ptr(False).u32(0).ptr(False).ptr(False).u32(0)
+    if over_tcp:
+        # Service control over MS-SCMR on ncacn_ip_tcp: EPM map on 135 → dynamic port.
+        port = random.randint(49664, 49690)
+        epm = _wire.TcpConv(_g(), pkts, attacker, target_ip, 135, conv.t + random.uniform(0.01, 0.1),
+                            dm, vlan, tagged=tagged)
+        epm.c(_wire.rpc_bind(_wire.EPM_UUID, 3, call_id=2, ndr64=False), gap=random.uniform(0.0005, 0.003))
+        epm.s(_wire.rpc_bind_ack("135", call_id=2, ndr64=False))
+        epm.c(_wire.rpc_request(3, _wire.epm_map_req(_wire.SVCCTL_UUID, 2), call_id=2))
+        epm.s(_wire.rpc_response(_wire.epm_map_resp(_wire.SVCCTL_UUID, 2, port, target_ip), call_id=2))
+        epm.close(gap=random.uniform(0.001, 0.01))
+        rpc = _wire.TcpConv(_g(), pkts, attacker, target_ip, port, epm.t + random.uniform(0.002, 0.02),
+                            dm, vlan, tagged=tagged)
+        rpc.c(_wire.rpc_bind(_wire.SVCCTL_UUID, 2, call_id=2), gap=random.uniform(0.0005, 0.003))
+        rpc.s(_wire.rpc_bind_ack(str(port), call_id=2))
+        rpc.c(_wire.rpc_request(15, open_scm.bytes(), call_id=3))
+        rpc.s(_wire.rpc_response(scm + bytes(4), call_id=3))
+        rpc.c(_wire.rpc_request(12, create.bytes(), call_id=4), gap=random.uniform(0.002, 0.02))
+        rpc.s(_wire.rpc_response(bytes(4) + svc + bytes(4), call_id=4))
+        rpc.c(_wire.rpc_request(19, svc + bytes(8), call_id=5))
+        rpc.s(_wire.rpc_response(bytes(4), call_id=5))
+        rpc.c(_wire.rpc_request(0, svc, call_id=6))
+        rpc.s(_wire.rpc_response(bytes(24), call_id=6))
+        rpc.close(gap=random.uniform(0.05, 0.3))
+        smb.tree = admin_tree
+        conv.c(smb.tree_disconnect_req(), gap=random.uniform(0.001, 0.01))
+        conv.s(smb.tree_disconnect_resp())
+        conv.close(gap=random.uniform(0.2, 0.8))
+        return tagged
+    _smb_tree(conv, smb, f"\\\\{server}\\IPC$", pipe=True)
+    pfid = _smb_pipe_bind(conv, smb, "svcctl", _wire.SVCCTL_UUID, 2, "\\PIPE\\ntsvcs")
+    _smb_rpc_call(conv, smb, pfid, 15, open_scm.bytes(), scm + bytes(4), call_id=2)
+    _smb_rpc_call(conv, smb, pfid, 12, create.bytes(), bytes(4) + svc + bytes(4), call_id=3)
     _smb_rpc_call(conv, smb, pfid, 19, svc + bytes(4) + bytes(4), bytes(4), call_id=4)
     _smb_rpc_call(conv, smb, pfid, 0, svc, bytes(20) + bytes(4), call_id=5)
     _smb_rpc_call(conv, smb, pfid, 0, scm, bytes(20) + bytes(4), call_id=6)
@@ -1875,14 +2007,23 @@ def gen_exfil_https(pkts: list, attacker: Host, c2_ip: str, off: float,
     t = off; dm = gw_mac or "ff:ff:ff:ff:ff:ff"; tagged = []
     prev = _tls_session_tickets.get((attacker.ip, c2_ip))
     sni = prev[2] if prev and len(prev) > 2 else f"cdn-{_dns_label(6)}.net"
-    for i in range(5):
-        cur_t = t + i * jit(30.0)
+    n, up_sz, gap_s, port = 5, 14400, 30.0, 443
+    down_lo, down_hi = 40, 90
+    if _ev.on("exfil-small-chunks"):
+        n, up_sz, gap_s = 24, None, 6.0; _ev.detail("uploads", "24 x 2-4 kB")
+    if _ev.on("exfil-port-8443"):
+        port = 8443; _ev.detail("port", 8443)
+    if _ev.on("exfil-server-replies"):
+        down_lo, down_hi = 1500, 3000; _ev.detail("server_reply", "1.5-3 kB per upload")
+    for i in range(n):
+        cur_t = t + i * jit(gap_s)
         tk = _tls_session_tickets.get((attacker.ip, c2_ip))
         conv = _tls_session(pkts, attacker, c2_ip, sni, cur_t, dm, vlan, version=13, kind="self",
                             resume=tk[0] if tk and tk[1] > cur_t else None, up=0, down=0,
-                            close=False, tagged=tagged, tickets=1)
-        conv.c(_wire.tls_app(14400, True), gap=random.uniform(0.0005, 0.003))
-        conv.s(_wire.tls_app(random.randint(40, 90), True))
+                            close=False, tagged=tagged, tickets=1, port=port)
+        conv.c(_wire.tls_app(up_sz if up_sz else random.randint(2000, 4000), True),
+               gap=random.uniform(0.0005, 0.003))
+        conv.s(_wire.tls_app(random.randint(down_lo, down_hi), True))
         conv.close(gap=random.uniform(0.01, 0.1))
     return tagged
 
@@ -1895,9 +2036,9 @@ class LabeledPacket:
     uses it directly instead of calling bytes(pkt), eliminating the most
     expensive per-packet cost.  Set by fast-path generators; None otherwise.
     """
-    __slots__ = ("pkt","label","phase","ttp","src_ip","dst_ip","proto","note","raw_bytes")
+    __slots__ = ("pkt","label","phase","ttp","src_ip","dst_ip","proto","note","raw_bytes","evasion")
     def __init__(self, pkt, label="benign", phase="", ttp="",
-                 src_ip="", dst_ip="", proto="", note="", raw_bytes=None):
+                 src_ip="", dst_ip="", proto="", note="", raw_bytes=None, evasion=""):
         self.pkt       = pkt
         self.label     = label
         self.phase     = phase
@@ -1907,6 +2048,7 @@ class LabeledPacket:
         self.proto     = proto
         self.note      = note
         self.raw_bytes = raw_bytes
+        self.evasion   = evasion     # evasion form ids applied to this packet's step ("a+b")
 
 @dataclass
 class AttackEvent:
@@ -1924,6 +2066,9 @@ class AttackEvent:
     # What produced the step and what its packets contain (rules are built from these)
     behaviors:        list = field(default_factory=list)
     observed:         dict = field(default_factory=dict)
+    # Evasion forms that changed this step (mirage/evasion.py) and what they chose
+    evasion:          list = field(default_factory=list)
+    evasion_detail:   dict = field(default_factory=dict)
 
 @dataclass
 class AttackContext:
@@ -2338,6 +2483,7 @@ def build_enterprise(
                 note: str = "", ws_filter: str = "", analyst_note: str = "",
                 behaviors: list = None) -> None:
             ttp = MITRE_TAGS.get(ttp_key, "")
+            ev_used, ev_detail = _ev.take_step()
             srcs = set(); dsts = set(); protos = set()
             for p in raw_pkts:
                 if p.haslayer("IP"):
@@ -2357,7 +2503,7 @@ def build_enterprise(
                 labeled.append(LabeledPacket(p, label="malicious", phase=phase, ttp=ttp,
                     src_ip=p["IP"].src if p.haslayer("IP") else "",
                     dst_ip=p["IP"].dst if p.haslayer("IP") else "",
-                    proto=pkt_proto))
+                    proto=pkt_proto, evasion="+".join(ev_used)))
             if attack_ctx is not None and raw_pkts:
                 ts = float(raw_pkts[0].time)
                 attack_ctx.events.append(AttackEvent(
@@ -2371,6 +2517,7 @@ def build_enterprise(
                     analyst_notes=analyst_note,
                     behaviors=behaviors or [_det.KEY_BEHAVIOR.get(ttp_key, ttp_key)],
                     observed=_det.observe(raw_pkts),
+                    evasion=ev_used, evasion_detail=ev_detail,
                 ))
 
         mal_pkts: list = []
@@ -2828,6 +2975,8 @@ def write_pcapng(labeled: List[LabeledPacket], output: str, topo: dict,
         comment = None
         if lp.label == "malicious":
             comment = f"label={lp.label}|phase={lp.phase}|ttp={lp.ttp}"
+            if getattr(lp, "evasion", ""):
+                comment += f"|evasion={lp.evasion}"
         # Use pre-cached bytes if available: lp.raw_bytes (set explicitly)
         # or pkt._cached_raw (set by fast-path generators like _tcp_fin, gen_http)
         raw = lp.raw_bytes or getattr(lp.pkt, '_cached_raw', None) or bytes(lp.pkt)
@@ -2857,7 +3006,8 @@ def write_pcapng(labeled: List[LabeledPacket], output: str, topo: dict,
         "phase_counts":  dict(phases_summary),
         "ttp_counts":    dict(ttp_summary),
         "mitre_mapping": MITRE_TAGS,
-        "pcapng_comment_schema": "label=<benign|malicious>|phase=<phase>|ttp=<MITRE_ID>",
+        "pcapng_comment_schema": "label=<benign|malicious>|phase=<phase>|ttp=<MITRE_ID>[|evasion=<form>[+<form>]]",
+        "evasion":      list(_ev.ACTIVE),
         "note": "Malicious packets carry EPB comment metadata. Filter in tshark: tshark -r file.pcapng -T fields -e frame.comment"
     }
     if ctx is not None and ctx.events:
@@ -2877,6 +3027,8 @@ def write_pcapng(labeled: List[LabeledPacket], output: str, topo: dict,
                     "wireshark_filter": e.wireshark_filter,
                     "behaviors": list(getattr(e, "behaviors", []) or []),
                     "observed": getattr(e, "observed", {}) or {},
+                    "evasion": list(getattr(e, "evasion", []) or []),
+                    "evasion_detail": getattr(e, "evasion_detail", {}) or {},
                 }
                 for e in ctx.events
             ]
@@ -3804,6 +3956,7 @@ def blend_pcap(
                        note: str = "", ws_filter: str = "", analyst_note: str = "",
                        behaviors: list = None) -> None:
             ttp = MITRE_TAGS.get(ttp_key, "")
+            ev_used, ev_detail = _ev.take_step()
             srcs: set = set(); dsts: set = set(); protos: set = set()
             for p in raw_pkts:
                 if p.haslayer("IP"):
@@ -3822,7 +3975,7 @@ def blend_pcap(
                     p, label="malicious", phase=phase, ttp=ttp,
                     src_ip=p["IP"].src if p.haslayer("IP") else "",
                     dst_ip=p["IP"].dst if p.haslayer("IP") else "",
-                    proto=pkt_proto,
+                    proto=pkt_proto, evasion="+".join(ev_used),
                 ))
             if raw_pkts:
                 ts = float(raw_pkts[0].time)
@@ -3837,6 +3990,7 @@ def blend_pcap(
                     analyst_notes=analyst_note,
                     behaviors=behaviors or [_det.KEY_BEHAVIOR.get(ttp_key, ttp_key)],
                     observed=_det.observe(raw_pkts),
+                    evasion=ev_used, evasion_detail=ev_detail,
                 ))
 
         # Scaled attack chain matching the source capture window
@@ -4079,6 +4233,37 @@ def _build_generator_registry():
             if callable(obj):
                 _GENERATOR_REGISTRY[name] = obj
 
+_OTHER_BRANDS = ("docusign", "adobe", "dropbox", "zoom", "linkedin")
+
+def _apply_lookalike_form(name: str) -> str:
+    """Rewrite a lookalike domain for an active phishing-domain evasion form.
+    The textbook form joins a brand to other text with a hyphen (sharepoint-abc.com)."""
+    brands = _det.LOOKALIKE_BRANDS
+    low = name.lower()
+    brand = next((b for b in brands if f"{b}-" in low), None)
+    if _ev.on("lookalike-other-brand"):
+        ob = random.choice(_OTHER_BRANDS)
+        _ev.detail("brand", ob)
+        if brand:
+            return name[:low.index(brand)] + ob + name[low.index(brand) + len(brand):]
+        return f"{ob}-{_dns_label(6)}.com"
+    if brand and _ev.on("lookalike-typosquat"):
+        i = low.index(brand)
+        typo = brand
+        for j in range(len(brand) - 1):
+            if brand[j] != brand[j + 1]:
+                typo = brand[:j] + brand[j + 1] + brand[j] + brand[j + 2:]
+                break
+        _ev.detail("brand", typo)
+        return name[:i] + typo + name[i + len(brand):]
+    if brand and _ev.on("lookalike-brand-subdomain"):
+        i = low.index(brand)
+        _ev.detail("form", f"{brand} as subdomain")
+        # sharepoint-abc.com -> sharepoint.abc.com (brand its own label, no hyphen)
+        return name[:i] + brand + "." + name[i + len(brand) + 1:]
+    return name
+
+
 def _resolve_rand(template: str, n: int = 6) -> str:
     """Replace {randN} tokens with N random lowercase letters."""
     import re
@@ -4214,6 +4399,7 @@ def execute_playbook_chain(labeled, attacker, pivot, targets, topo,
             ttp="", generators=()):
         # The step's own `ttp:` is the label; mitre_key is only a fallback for old playbooks
         ttp = ttp or MITRE_TAGS.get(mitre_key, "")
+        ev_used, ev_detail = _ev.take_step()
         srcs: set = set(); dsts: set = set(); protos: set = set()
         for p in raw_pkts:
             if p.haslayer("IP"): srcs.add(p["IP"].src); dsts.add(p["IP"].dst)
@@ -4223,7 +4409,7 @@ def execute_playbook_chain(labeled, attacker, pivot, targets, topo,
             labeled.append(LabeledPacket(p, label="malicious", phase=phase, ttp=ttp,
                 src_ip=p["IP"].src if p.haslayer("IP") else "",
                 dst_ip=p["IP"].dst if p.haslayer("IP") else "",
-                proto=next(iter(protos), "")))
+                proto=next(iter(protos), ""), evasion="+".join(ev_used)))
         if attack_ctx and raw_pkts:
             attack_ctx.events.append(AttackEvent(
                 timestamp=float(raw_pkts[0].time), phase=phase, ttp=ttp,
@@ -4233,7 +4419,7 @@ def execute_playbook_chain(labeled, attacker, pivot, targets, topo,
                 analyst_notes=analyst_note,
                 behaviors=(_det.behaviors_for_generators(generators)
                            or [_det.KEY_BEHAVIOR.get(mitre_key, mitre_key)]),
-                observed=_det.observe(raw_pkts)))
+                observed=_det.observe(raw_pkts), evasion=ev_used, evasion_detail=ev_detail))
 
     offs = profile.phase_offsets
     def pt(k, fb=0.1):
@@ -4296,9 +4482,9 @@ def execute_playbook_chain(labeled, attacker, pivot, targets, topo,
 
             # Resolve SNI / qname templates
             if "sni_template" in params:
-                params["sni"] = _resolve_rand(params.pop("sni_template"))
+                params["sni"] = _apply_lookalike_form(_resolve_rand(params.pop("sni_template")))
             if "qname_template" in params:
-                params["qname"] = _resolve_rand(params.pop("qname_template"))
+                params["qname"] = _apply_lookalike_form(_resolve_rand(params.pop("qname_template")))
                 params["qtype"] = "A"
 
             t_call = phase_t + t_offset
@@ -4333,8 +4519,8 @@ def execute_playbook_chain(labeled, attacker, pivot, targets, topo,
 
             elif dst_key == "c2":
                 if gen_name == "gen_tls":
-                    sni = _safe_params.pop("sni", None) or _resolve_rand(
-                        _safe_params.pop("sni_template", "cdn-{rand6}.example.com"))
+                    sni = _safe_params.pop("sni", None) or _apply_lookalike_form(_resolve_rand(
+                        _safe_params.pop("sni_template", "cdn-{rand6}.example.com")))
                     t_off2 = float(_safe_params.pop("t_offset", 0))
                     gen_fn(raw, actor, c2_ip, sni, t_call + t_off2,
                            gw_mac=gw, vlan=vlan)
@@ -4490,6 +4676,14 @@ def _uuid_bytes_le(u: str) -> bytes:
 def gen_ldap_recon(pkts, attacker, off, topo, vlan=0):
     """Quiet LDAP enumeration (APT29/VoltTyphoon — no port scan noise)."""
     t=off; dc=topo["dc_ip"]; dc_mac=topo.get("dc_mac","00:50:56:aa:bb:cc"); tagged=[]
+    if _ev.on("ldaps"):
+        _ev.detail("port", "636 (LDAPS)")
+        for i in range(5):
+            cur = t + i * random.uniform(2.0, 8.0)
+            _tls_session(pkts, attacker, dc, f"{_name_of(dc, topo) or 'dc01'}", cur, dc_mac, vlan,
+                         port=636, version=12, kind="internal",
+                         up=random.randint(120, 260), down=random.randint(800, 2800), tagged=tagged)
+        return tagged
     queries=[b"(&(objectCategory=group)(cn=Domain Admins))",
              b"(&(objectClass=user)(servicePrincipalName=*)(!(samAccountName=krbtgt)))",
              b"(&(objectCategory=computer)(userAccountControl:1.2.840.113556.1.4.803:=524288))",
@@ -4585,8 +4779,11 @@ def gen_wmi_exec(pkts, attacker, target_ip, off, gw_mac="", vlan=0):
 def gen_mfa_fatigue(pkts, attacker, target_ip, off, gw_mac="", vlan=0):
     """MFA push-bomb attack (LAPSUS$ signature): repeated Azure AD sign-in sessions."""
     t = off; dm = gw_mac or "ff:ff:ff:ff:ff:ff"; tagged = []
+    lo, hi = 3.0, 12.0
+    if _ev.on("mfa-slow"):
+        lo, hi = 120.0, 180.0; _ev.detail("pace", "2-3 min between pushes")
     for i in range(random.randint(8, 15)):
-        cur = t + i * random.uniform(3.0, 12.0)
+        cur = t + i * random.uniform(lo, hi)
         _tls_session(pkts, attacker, target_ip, "login.microsoftonline.com", cur, dm, vlan,
                      version=13, up=random.randint(600, 1600), down=random.randint(200, 600),
                      tagged=tagged)
@@ -4611,19 +4808,35 @@ def gen_slow_dns_c2(pkts, attacker, off, topo, vlan=0,
     """Slow DNS TXT C2 (VoltTyphoon/APT29 low-and-slow)."""
     import base64
     tagged=[]; dc=topo["dc_ip"]
+    base_dom = "telemetry.update-service.net"
+    qt = "TXT"
+    if _ev.on("dns-cname-queries"):
+        qt = "CNAME"; _ev.detail("qtype", "CNAME")
+    mode = ("short" if _ev.on("dns-short-labels") else
+            "hex" if _ev.on("dns-hex-labels") else "base32")
+    if mode == "short": _ev.detail("labels", "4-5 short labels")
+    if mode == "hex": _ev.detail("encoding", "hex")
     for i in range(count):
         jit_s=random.uniform(-jitter_pct,jitter_pct)*interval_s
         cur=off+i*interval_s+jit_s; sp=random.randint(49152,65535)
-        lbl=_dns_tunnel_label(random.randint(15,25))
-        dom=f"{lbl}.telemetry.update-service.net"
+        if mode == "short":
+            pre=".".join(_dns_tunnel_label(random.randint(10,14)) for _ in range(random.randint(4,5)))
+        elif mode == "hex":
+            pre=_dns_hex_label(random.randint(15,25))
+        else:
+            pre=_dns_tunnel_label(random.randint(15,25))
+        dom=f"{pre}.{base_dom}"
         q=(_eth(attacker.mac,"ff:ff:ff:ff:ff:ff",vlan)/_ip(attacker.ip,dc,attacker.os_ttl)/
-           UDP(sport=sp,dport=53)/DNS(id=random.randint(1,65535),rd=1,qd=DNSQR(qname=dom,qtype="TXT")))
+           UDP(sport=sp,dport=53)/DNS(id=random.randint(1,65535),rd=1,qd=DNSQR(qname=dom,qtype=qt)))
         q.time=cur; pkts.append(q); tagged.append(q)
-        txt=base64.b64encode(_entropy_bytes(random.randint(20,60),6.0)).decode()
+        if qt=="CNAME":
+            ans=DNSRR(rrname=dom,type="CNAME",ttl=0,rdata=(_dns_tunnel_label(random.randint(20,40))+"."+base_dom).encode())
+        else:
+            txt=base64.b64encode(_entropy_bytes(random.randint(20,60),6.0)).decode()
+            ans=DNSRR(rrname=dom,type="TXT",ttl=0,rdata=txt.encode())
         r=(_eth("ff:ff:ff:ff:ff:ff",attacker.mac,vlan)/_ip(dc,attacker.ip,64)/
            UDP(sport=53,dport=sp)/
-           DNS(id=q[DNS].id,qr=1,rd=1,ra=1,qd=DNSQR(qname=dom,qtype="TXT"),
-               an=DNSRR(rrname=dom,type="TXT",ttl=0,rdata=txt.encode())))
+           DNS(id=q[DNS].id,qr=1,rd=1,ra=1,qd=DNSQR(qname=dom,qtype=qt),an=ans))
         r.time=cur+_dns_response_latency(dom); pkts.append(r); tagged.append(r)
     return tagged
 
@@ -4634,12 +4847,22 @@ def gen_c2_https_slow(pkts, attacker, c2_ip, off, gw_mac="", vlan=0,
     a self-signed certificate, a small check-in and a small tasking response."""
     t = off; dm = gw_mac or "ff:ff:ff:ff:ff:ff"; tagged = []
     sni = random.choice(["cdn-updates.azureedge.net", "telemetry.microsoft.com", "api.software-updates.io"])
+    port = 443
+    prof = None
+    if _ev.on("c2-domain-rotation"):
+        sni = f"cdn-{_dns_label(8)}.azureedge.net"; _ev.detail("sni", sni)
+    if _ev.on("c2-no-sni"):
+        sni = ""; _ev.detail("sni", "(none)")
+    if _ev.on("c2-port-8443"):
+        port = 8443; _ev.detail("port", 8443)
+    if _ev.on("c2-go-tls-client"):
+        prof = "go"; _ev.detail("ja", "Go crypto/tls ClientHello")
     for i in range(count):
         jit_s = random.uniform(-jitter_pct, jitter_pct) * interval_s
         cur = t + i * interval_s + jit_s
         _tls_session(pkts, attacker, c2_ip, sni, cur, dm, vlan, version=12, kind="self",
                      up=random.randint(220, 480), down=random.randint(180, 520), tagged=tagged,
-                     alpn=["http/1.1"])
+                     alpn=["http/1.1"], port=port, profile=prof)
     return tagged
 
 
@@ -4833,6 +5056,7 @@ def build_threat_actor_chain(labeled, attacker, pivot, targets, topo,
 
     def tag(raw_pkts, phase, ttp_key, note="", ws_filter="", analyst_note="", behaviors=None):
         ttp=MITRE_TAGS.get(ttp_key,""); srcs=set(); dsts=set(); protos=set()
+        ev_used, ev_detail = _ev.take_step()
         for p in raw_pkts:
             if p.haslayer("IP"): srcs.add(p["IP"].src); dsts.add(p["IP"].dst)
             if p.haslayer("TCP"):    protos.add(f"TCP/{min(p['TCP'].dport,p['TCP'].sport)}")
@@ -4841,7 +5065,7 @@ def build_threat_actor_chain(labeled, attacker, pivot, targets, topo,
             labeled.append(LabeledPacket(p,label="malicious",phase=phase,ttp=ttp,
                 src_ip=p["IP"].src if p.haslayer("IP") else "",
                 dst_ip=p["IP"].dst if p.haslayer("IP") else "",
-                proto=next(iter(protos),"")))
+                proto=next(iter(protos),""), evasion="+".join(ev_used)))
         if attack_ctx and raw_pkts:
             attack_ctx.events.append(AttackEvent(
                 timestamp=float(raw_pkts[0].time),phase=phase,ttp=ttp,
@@ -4849,7 +5073,7 @@ def build_threat_actor_chain(labeled, attacker, pivot, targets, topo,
                 dst_ip=", ".join(sorted(dsts)[:4]),proto=", ".join(sorted(protos)[:3]),
                 pkt_count=len(raw_pkts),wireshark_filter=ws_filter,analyst_notes=analyst_note,
                 behaviors=behaviors or [_det.KEY_BEHAVIOR.get(ttp_key, ttp_key)],
-                observed=_det.observe(raw_pkts)))
+                observed=_det.observe(raw_pkts), evasion=ev_used, evasion_detail=ev_detail))
 
     offs=profile.phase_offsets
     def pt(k,fb=0.1): return abs_t(offs.get(k,fb)*1800)
@@ -4880,10 +5104,11 @@ def build_threat_actor_chain(labeled, attacker, pivot, targets, topo,
     print(f"  [*] Initial access: {profile.initial_access_desc[:60]}")
     if profile.initial_access_ttp in ("spearphish","spearphish_macro"):
         raw=[]
-        gen_dns(raw,pivot,f"docs.sharepoint-{_dns_label(6)}.com","A",
+        _phish = _apply_lookalike_form(f"docs.sharepoint-{_dns_label(6)}.com")
+        gen_dns(raw,pivot,_phish,"A",
                 pt("initial_access",0.05),topo=topo,gw_mac=get_gw_mac(pivot),
                 vlan=get_vlan(pivot),suppress_cached=False)
-        gen_tls(raw,pivot,c2_ip,f"docs.sharepoint-{_dns_label(6)}.com",
+        gen_tls(raw,pivot,c2_ip,_phish,
                 pt("initial_access",0.05)+0.5,gw_mac=get_gw_mac(pivot),vlan=get_vlan(pivot))
         tag(raw,"initial_access",
             "spearphish_attachment" if profile.initial_access_ttp=="spearphish_macro" else "spearphish_link",
@@ -5335,6 +5560,12 @@ def export_zeek_logs(labeled: list, ctx: "AttackContext", output_base: str) -> s
 
         if key not in flows:
             svc = PORT_SVC.get(min(sp,dp), "-")
+            if svc == "-" and p.haslayer("Raw") and p.haslayer("TCP"):
+                pl = bytes(p["Raw"].load)
+                if pl[:4] in (b"GET ", b"POST", b"PUT ", b"HEAD"):
+                    svc = "http"
+                elif len(pl) > 2 and pl[0] == 0x16 and pl[1] == 0x03:
+                    svc = "ssl"
             flows[key] = {
                 "uid": _uid(*key[:4]),
                 "ts": _ts(lp), "te": _ts(lp),
@@ -5382,25 +5613,19 @@ def export_zeek_logs(labeled: list, ctx: "AttackContext", output_base: str) -> s
             except Exception:
                 pass
 
-        # ── HTTP tracking ──
-        if p.haslayer("Raw") and p.haslayer("TCP") and dp == 80:
+        # ── HTTP tracking (any TCP port, by content) ──
+        if p.haslayer("Raw") and p.haslayer("TCP"):
             try:
                 raw = p["Raw"].load.decode("utf-8", "ignore")
                 if raw.startswith(("GET ", "POST ", "PUT ", "DELETE ", "HEAD ")):
                     http_sessions.append((lp, None))
-            except Exception:
-                pass
-        elif p.haslayer("Raw") and p.haslayer("TCP") and sp == 80:
-            try:
-                raw = p["Raw"].load.decode("utf-8", "ignore")
-                if raw.startswith("HTTP/"):
-                    if http_sessions and http_sessions[-1][1] is None:
-                        http_sessions[-1] = (http_sessions[-1][0], lp)
+                elif raw.startswith("HTTP/") and http_sessions and http_sessions[-1][1] is None:
+                    http_sessions[-1] = (http_sessions[-1][0], lp)
             except Exception:
                 pass
 
-        # ── TLS tracking ──
-        if p.haslayer("Raw") and p.haslayer("TCP") and dp == 443:
+        # ── TLS tracking (any TCP port, by content) ──
+        if p.haslayer("Raw") and p.haslayer("TCP"):
             raw = bytes(p["Raw"].load)
             if len(raw) > 5 and raw[0] == 0x16 and raw[1] == 0x03:
                 tls_key = (src, dst, sp, dp)
@@ -5723,6 +5948,10 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1] == "test":
         from mirage.ruletest import main as test_main
         sys.exit(test_main(sys.argv[2:]))
+    # Subcommand: `mirage evade` scores rules against disguised forms of each attack step.
+    if len(sys.argv) > 1 and sys.argv[1] == "evade":
+        from mirage.evade import main as evade_main
+        sys.exit(evade_main(sys.argv[2:]))
 
     ap = argparse.ArgumentParser(
         description="Mirage — enterprise network traffic simulation",
@@ -5743,6 +5972,9 @@ Examples:
 
   # View malicious packets only (tshark):
   tshark -r enterprise.pcapng -Y 'frame.comment contains "malicious"'
+
+  # A FIN7 run with its HTTPS beacon on port 8443 and AES Kerberoasting
+  mirage --mode both --seed 42 --threat-actor FIN7 --evasion c2-port-8443,kerberoast-aes
 
   # View by ATT&CK phase (tshark):
   tshark -r enterprise.pcapng -T fields -e ip.src -e ip.dst -e frame.comment -Y 'frame.comment contains "lateral_movement"'
@@ -5780,7 +6012,22 @@ Examples:
                     help="skip PDF report generation")
     ap.add_argument("--no-detections", action="store_true", dest="no_detections",
                     help="skip Sigma/Suricata rule and Zeek log generation")
+    ap.add_argument("--evasion", action="append", default=[], metavar="FORM",
+                    help="disguise attack steps with these network evasion forms (repeatable or "
+                         "comma-separated; see --list-evasions). Score rules against every form "
+                         "with `mirage evade`.")
+    ap.add_argument("--list-evasions", action="store_true", dest="list_evasions",
+                    help="list the network evasion forms and exit")
     args = ap.parse_args()
+
+    if args.list_evasions:
+        print(_ev.catalog_text())
+        sys.exit(0)
+    try:
+        _evasion_ids = _ev.resolve(args.evasion)
+    except ValueError as e:
+        print(f"[!] --evasion: {e}"); sys.exit(1)
+    _ev.activate(_evasion_ids)
 
     # ── BLEND MODE ───────────────────────────────────────────────────────
     if args.list_actors:
@@ -5856,6 +6103,8 @@ Examples:
                     wireshark_filter=ev.get("wireshark_filter",""), analyst_notes="",
                     behaviors=list(ev.get("behaviors") or []),
                     observed=dict(ev.get("observed") or {}),
+                    evasion=list(ev.get("evasion") or []),
+                    evasion_detail=dict(ev.get("evasion_detail") or {}),
                 ))
         # Reconstruct minimal topo
         topo = manifest.get("topology",{})
@@ -5891,6 +6140,8 @@ Examples:
     args.seed = seed  # store back so report can reference it
     print(f"[+] Seed: {seed}  (use --seed {seed} to reproduce)")
     print(f"[+] Mode: {args.mode}  Users: {args.users}  Duration: {args.duration}s  Subnets: {args.subnets}  VLAN: {args.vlan}")
+    if _ev.ACTIVE:
+        print(f"[+] Evasion forms: {', '.join(_ev.ACTIVE)}")
 
     ctx = AttackContext(
         seed=seed, mode=args.mode, n_users=args.users,
@@ -5957,6 +6208,10 @@ Examples:
             generate_suricata_rules(ctx, labeled, out_base)
             export_zeek_logs(labeled, ctx, out_base)
             generate_windows_events(ctx, labeled, out_base)
+            if _ev.ACTIVE:
+                print("[+] Note: evasion forms are active. The generated rules describe the "
+                      "undisguised technique, so some may not fire on this run. Use "
+                      "`mirage evade` to score rules against every evasion form.")
         else:
             print("[+] Skipping detection engineering outputs (no attack events)")
     elif getattr(args, "no_detections", False):
@@ -6239,6 +6494,9 @@ def _events_kerberoast(ev: "AttackEvent", ctx: "AttackContext",
     dom  = domain.split(".")[0].upper()
     pivot_host = ip_to_host.get(ctx.pivot_ip)
     pivot_computer = pivot_host.hostname if pivot_host else ctx.pivot_ip
+    _evf = set(getattr(ev, "evasion", []) or [])
+    enc = "0x12" if "kerberoast-aes" in _evf else "0x17"
+    step = 120.0 if "kerberoast-slow" in _evf else 1.2
 
     spns = [
         ("svc_mssql",   f"MSSQLSvc/sql01.{domain}:1433"),
@@ -6249,14 +6507,14 @@ def _events_kerberoast(ev: "AttackEvent", ctx: "AttackContext",
         ("svc_vmware",  f"HTTP/vcenter.{domain}:443"),
     ]
     for i, (svc_user, spn) in enumerate(spns):
-        evts.append(_win_event(4769, "Security", dc_hostname, _win_ts(ts, i * 1.2),
+        evts.append(_win_event(4769, "Security", dc_hostname, _win_ts(ts, i * step),
             {"SubjectUserSid": _sid(dom, ctx.pivot_user),
              "SubjectUserName": ctx.pivot_user,
              "SubjectDomainName": dom,
              "ServiceName": svc_user,
              "ServiceSid": _sid(dom, svc_user),
              "TicketOptions": "0x40800000",
-             "TicketEncryptionType": "0x17",
+             "TicketEncryptionType": enc,
              "IpAddress": f"::ffff:{ctx.pivot_ip}",
              "IpPort": str(random.randint(49152, 65535)),
              "Status": "0x0",
@@ -6378,11 +6636,13 @@ def _events_psexec(ev: "AttackEvent", ctx: "AttackContext",
     dom  = domain.split(".")[0].upper()
     dc_host = ip_to_host.get(ctx.dc_ip)
     dc_computer = dc_host.hostname if dc_host else dc_hostname
+    _svc = (getattr(ev, "evasion_detail", {}) or {}).get("service", "PSEXESVC")
+    _svc_exe = _svc + ".exe"
 
-    # 7045 on target (DC): PSEXESVC service installed
+    # 7045 on target (DC): service installed
     evts.append(_win_event(7045, "System", dc_computer, _win_ts(ts),
-        {"ServiceName": "PSEXESVC",
-         "ImagePath": "%SystemRoot%\\PSEXESVC.exe",
+        {"ServiceName": _svc,
+         "ImagePath": "%SystemRoot%\\" + _svc_exe,
          "ServiceType": "user mode service",
          "StartType": "demand start",
          "AccountName": "LocalSystem"},
@@ -6394,8 +6654,8 @@ def _events_psexec(ev: "AttackEvent", ctx: "AttackContext",
          "SubjectUserName": ctx.pivot_user,
          "SubjectDomainName": dom,
          "SubjectLogonId": _luid(),
-         "ServiceName": "PSEXESVC",
-         "ServiceFileName": "%SystemRoot%\\PSEXESVC.exe",
+         "ServiceName": _svc,
+         "ServiceFileName": "%SystemRoot%\\" + _svc_exe,
          "ServiceType": "0x10",
          "ServiceStartType": "3",
          "ServiceAccount": "LocalSystem"},
@@ -6408,7 +6668,7 @@ def _events_psexec(ev: "AttackEvent", ctx: "AttackContext",
          "SubjectDomainName": dom,
          "SubjectLogonId": "0x3e7",
          "NewProcessId": hex(_pid()),
-         "NewProcessName": "C:\\Windows\\PSEXESVC.exe",
+         "NewProcessName": "C:\\Windows\\" + _svc_exe,
          "TokenElevationType": "%%1936",
          "ProcessId": "0x1f4",
          "CommandLine": "C:\\Windows\\PSEXESVC.exe",
@@ -6424,8 +6684,8 @@ def _events_psexec(ev: "AttackEvent", ctx: "AttackContext",
         {"RuleName": "technique_id=T1569.002,technique_name=Service Execution",
          "ProcessGuid": _guid(),
          "ProcessId": str(_pid()),
-         "Image": "C:\\Windows\\PSEXESVC.exe",
-         "CommandLine": "C:\\Windows\\PSEXESVC.exe",
+         "Image": "C:\\Windows\\" + _svc_exe,
+         "CommandLine": "C:\\Windows\\" + _svc_exe,
          "CurrentDirectory": "C:\\Windows\\system32\\",
          "User": "NT AUTHORITY\\SYSTEM",
          "LogonGuid": _guid(),
@@ -6435,7 +6695,7 @@ def _events_psexec(ev: "AttackEvent", ctx: "AttackContext",
          "ParentImage": "C:\\Windows\\System32\\services.exe",
          "ParentCommandLine": "C:\\Windows\\system32\\services.exe",
          "IntegrityLevel": "System",
-         "Hashes": _hash_set("PSEXESVC.exe"),
+         "Hashes": _hash_set(_svc_exe),
          "ParentUser": "NT AUTHORITY\\SYSTEM"},
         label="malicious", phase=ev.phase, ttp=ev.ttp, correlation_id=corr))
     return evts
