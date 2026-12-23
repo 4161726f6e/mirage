@@ -153,7 +153,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: 4161726f6e/mirage@v1.4.0        # a release tag (or a commit SHA)
+      - uses: 4161726f6e/mirage@v1.5.0        # a release tag (or a commit SHA)
         with:
           rules: |
             detections/suricata

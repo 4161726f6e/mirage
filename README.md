@@ -409,7 +409,7 @@ mirage test --rules detections/ --actor APT29,FIN7 --must-catch T1558.003 \
 
 It prints a technique-by-rule matrix, checks an optional expectations file ("sid 9100001
 catches T1003.006", "this rule must not fire"), and writes JSON, CSV, Markdown, JUnit and
-SARIF. A GitHub Action (`uses: 4161726f6e/mirage@v1.4.0`) runs it in CI with the job
+SARIF. A GitHub Action (`uses: 4161726f6e/mirage@v1.5.0`) runs it in CI with the job
 summary and code-scanning annotations on your rule files. See
 [docs/test-your-rules.md](https://github.com/4161726f6e/mirage/blob/main/docs/test-your-rules.md).
 
